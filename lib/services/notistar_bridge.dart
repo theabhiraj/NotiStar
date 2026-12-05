@@ -1,0 +1,335 @@
+import 'dart:async';
+
+import 'package:flutter/services.dart';
+
+import '../models/notification_models.dart';
+
+abstract class NotistarApi {
+  Stream<Map<dynamic, dynamic>> get events;
+  Future<ServiceStatus> getStatus();
+  Future<ServiceStatus> ensureListenerBound();
+  Future<void> openNotificationAccessSettings();
+  Future<void> openNotificationAccessDetailSettings();
+  Future<void> requestIgnoreBatteryOptimizations();
+  Future<void> openAppDetailsSettings();
+  Future<void> requestPostNotificationsPermission();
+  Future<void> requestCallLogPermission();
+  Future<int> syncCallLog();
+  Future<List<NotificationRecord>> getNotifications({
+    int limit = 100,
+    int offset = 0,
+    String? search,
+    String? packageName,
+    String? filterMode,
+    bool starredOnly = false,
+    bool includeOngoing = true,
+    bool includeMuted = false,
+    int? fromMs,
+    int? toMs,
+  });
+  Future<List<NotificationRecord>> getPersonCallHistory({
+    String? personName,
+    String? phoneNumber,
+    int limit = 200,
+  });
+  Future<List<AppSummary>> getAppSummaries({
+    bool includeOngoing = true,
+    bool onlyMuted = false,
+  });
+  Future<ArchiveStats> getStats();
+  Future<bool> setStarred(int id, bool starred);
+  Future<bool> deleteNotification(int id);
+  Future<int> deleteNotifications(List<int> ids);
+  Future<int> deleteOlderThan(int days);
+  Future<int> clearAll({bool keepStarred = true});
+  Future<CaptureSettings> getSettings();
+  Future<CaptureSettings> updateSettings({
+    bool? captureEnabled,
+    bool? ignoreOngoing,
+    bool? ignoreGroupSummary,
+    bool? keepAliveEnabled,
+    int? dedupWindowMs,
+    String? togglePackageName,
+    bool? toggleIgnored,
+  });
+  Future<Uint8List?> getAppIcon(String packageName);
+  Future<ExportResult> exportJson();
+  Future<ImportResult> importJson();
+}
+
+class MethodChannelNotistarApi implements NotistarApi {
+  MethodChannelNotistarApi._();
+
+  static final MethodChannelNotistarApi instance = MethodChannelNotistarApi._();
+
+  static const MethodChannel _methodChannel =
+      MethodChannel('com.abhiraj.notistar/methods');
+  static const EventChannel _eventChannel =
+      EventChannel('com.abhiraj.notistar/events');
+
+  final Map<String, Uint8List?> _iconCache = {};
+  final Map<String, Future<Uint8List?>> _pendingIconRequests = {};
+  Stream<Map<dynamic, dynamic>>? _broadcastEvents;
+
+  @override
+  Stream<Map<dynamic, dynamic>> get events {
+    _broadcastEvents ??= _eventChannel
+        .receiveBroadcastStream()
+        .where((event) => event is Map)
+        .cast<Map<dynamic, dynamic>>();
+    return _broadcastEvents!;
+  }
+
+  @override
+  Future<ServiceStatus> getStatus() async {
+    final map = await _methodChannel.invokeMethod<Map<dynamic, dynamic>>('getStatus');
+    return map == null ? ServiceStatus.initial : ServiceStatus.fromMap(map);
+  }
+
+  @override
+  Future<ServiceStatus> ensureListenerBound() async {
+    final map =
+        await _methodChannel.invokeMethod<Map<dynamic, dynamic>>('ensureListenerBound');
+    return map == null ? ServiceStatus.initial : ServiceStatus.fromMap(map);
+  }
+
+  @override
+  Future<void> openNotificationAccessSettings() async {
+    await _methodChannel.invokeMethod<void>('openNotificationAccessSettings');
+  }
+
+  @override
+  Future<void> openNotificationAccessDetailSettings() async {
+    await _methodChannel.invokeMethod<void>('openNotificationAccessDetailSettings');
+  }
+
+  @override
+  Future<void> requestIgnoreBatteryOptimizations() async {
+    await _methodChannel.invokeMethod<void>('requestIgnoreBatteryOptimizations');
+  }
+
+  @override
+  Future<void> openAppDetailsSettings() async {
+    await _methodChannel.invokeMethod<void>('openAppDetailsSettings');
+  }
+
+  @override
+  Future<void> requestPostNotificationsPermission() async {
+    await _methodChannel.invokeMethod<void>('requestPostNotificationsPermission');
+  }
+
+  @override
+  Future<void> requestCallLogPermission() async {
+    await _methodChannel.invokeMethod<void>('requestCallLogPermission');
+  }
+
+  @override
+  Future<int> syncCallLog() async {
+    final res = await _methodChannel.invokeMethod<int>('syncCallLog');
+    return res ?? 0;
+  }
+
+  @override
+  Future<List<NotificationRecord>> getNotifications({
+    int limit = 100,
+    int offset = 0,
+    String? search,
+    String? packageName,
+    String? filterMode,
+    bool starredOnly = false,
+    bool includeOngoing = true,
+    bool includeMuted = false,
+    int? fromMs,
+    int? toMs,
+  }) async {
+    final list = await _methodChannel.invokeMethod<List<dynamic>>(
+      'getNotifications',
+      {
+        'limit': limit,
+        'offset': offset,
+        'search': search,
+        'packageName': packageName,
+        'filterMode': filterMode,
+        'starredOnly': starredOnly,
+        'includeOngoing': includeOngoing,
+        'includeMuted': includeMuted,
+        'fromMs': fromMs,
+        'toMs': toMs,
+      },
+    );
+    if (list == null) return [];
+    return list
+        .whereType<Map<dynamic, dynamic>>()
+        .map(NotificationRecord.fromMap)
+        .toList();
+  }
+
+  @override
+  Future<List<NotificationRecord>> getPersonCallHistory({
+    String? personName,
+    String? phoneNumber,
+    int limit = 200,
+  }) async {
+    final list = await _methodChannel.invokeMethod<List<dynamic>>(
+      'getPersonCallHistory',
+      {
+        'personName': personName,
+        'phoneNumber': phoneNumber,
+        'limit': limit,
+      },
+    );
+    if (list == null) return [];
+    return list
+        .whereType<Map<dynamic, dynamic>>()
+        .map(NotificationRecord.fromMap)
+        .toList();
+  }
+
+  @override
+  Future<List<AppSummary>> getAppSummaries({
+    bool includeOngoing = true,
+    bool onlyMuted = false,
+  }) async {
+    final list = await _methodChannel.invokeMethod<List<dynamic>>(
+      'getAppSummaries',
+      {
+        'includeOngoing': includeOngoing,
+        'onlyMuted': onlyMuted,
+      },
+    );
+    if (list == null) return [];
+    return list
+        .whereType<Map<dynamic, dynamic>>()
+        .map(AppSummary.fromMap)
+        .toList();
+  }
+
+  @override
+  Future<ArchiveStats> getStats() async {
+    final map = await _methodChannel.invokeMethod<Map<dynamic, dynamic>>('getStats');
+    return map == null ? ArchiveStats.empty : ArchiveStats.fromMap(map);
+  }
+
+  @override
+  Future<bool> setStarred(int id, bool starred) async {
+    final res = await _methodChannel.invokeMethod<bool>(
+      'setStarred',
+      {'id': id, 'starred': starred},
+    );
+    return res ?? false;
+  }
+
+  @override
+  Future<bool> deleteNotification(int id) async {
+    final res = await _methodChannel.invokeMethod<bool>(
+      'deleteNotification',
+      {'id': id},
+    );
+    return res ?? false;
+  }
+
+  @override
+  Future<int> deleteNotifications(List<int> ids) async {
+    if (ids.isEmpty) return 0;
+    final res = await _methodChannel.invokeMethod<int>(
+      'deleteNotifications',
+      {'ids': ids},
+    );
+    return res ?? 0;
+  }
+
+  @override
+  Future<int> deleteOlderThan(int days) async {
+    final res = await _methodChannel.invokeMethod<int>(
+      'deleteOlderThan',
+      {'days': days},
+    );
+    return res ?? 0;
+  }
+
+  @override
+  Future<int> clearAll({bool keepStarred = true}) async {
+    final res = await _methodChannel.invokeMethod<int>(
+      'clearAll',
+      {'keepStarred': keepStarred},
+    );
+    return res ?? 0;
+  }
+
+  @override
+  Future<CaptureSettings> getSettings() async {
+    final map = await _methodChannel.invokeMethod<Map<dynamic, dynamic>>('getSettings');
+    return map == null ? CaptureSettings.defaults : CaptureSettings.fromMap(map);
+  }
+
+  @override
+  Future<CaptureSettings> updateSettings({
+    bool? captureEnabled,
+    bool? ignoreOngoing,
+    bool? ignoreGroupSummary,
+    bool? keepAliveEnabled,
+    int? dedupWindowMs,
+    String? togglePackageName,
+    bool? toggleIgnored,
+  }) async {
+    final args = <String, dynamic>{};
+    if (captureEnabled != null) args['captureEnabled'] = captureEnabled;
+    if (ignoreOngoing != null) args['ignoreOngoing'] = ignoreOngoing;
+    if (ignoreGroupSummary != null) args['ignoreGroupSummary'] = ignoreGroupSummary;
+    if (keepAliveEnabled != null) args['keepAliveEnabled'] = keepAliveEnabled;
+    if (dedupWindowMs != null) args['dedupWindowMs'] = dedupWindowMs;
+    if (togglePackageName != null && toggleIgnored != null) {
+      args['togglePackageName'] = togglePackageName;
+      args['toggleIgnored'] = toggleIgnored;
+    }
+    final map = await _methodChannel.invokeMethod<Map<dynamic, dynamic>>(
+      'updateSettings',
+      args,
+    );
+    return map == null ? CaptureSettings.defaults : CaptureSettings.fromMap(map);
+  }
+
+  @override
+  Future<Uint8List?> getAppIcon(String packageName) {
+    if (_iconCache.containsKey(packageName)) {
+      return Future.value(_iconCache[packageName]);
+    }
+    final pending = _pendingIconRequests[packageName];
+    if (pending != null) return pending;
+
+    final future = _methodChannel
+        .invokeMethod<Uint8List>('getAppIcon', {'packageName': packageName})
+        .then((bytes) {
+      if (_iconCache.length > 200) {
+        _iconCache.clear();
+      }
+      _iconCache[packageName] = bytes;
+      _pendingIconRequests.remove(packageName);
+      return bytes;
+    }).catchError((_) {
+      _pendingIconRequests.remove(packageName);
+      return null;
+    });
+
+    _pendingIconRequests[packageName] = future;
+    return future;
+  }
+
+  @override
+  Future<ExportResult> exportJson() async {
+    final map = await _methodChannel.invokeMethod<Map<dynamic, dynamic>>('exportJson');
+    if (map == null) {
+      return const ExportResult(exported: false, cancelled: true, count: 0);
+    }
+    return ExportResult.fromMap(map);
+  }
+
+  @override
+  Future<ImportResult> importJson() async {
+    final map = await _methodChannel.invokeMethod<Map<dynamic, dynamic>>('importJson');
+    if (map == null) {
+      return const ImportResult(imported: 0, skipped: 0, cancelled: true);
+    }
+    return ImportResult.fromMap(map);
+  }
+}
