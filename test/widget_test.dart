@@ -72,7 +72,6 @@ class FakeNotistarApi implements NotistarApi {
     String? packageName,
     String? filterMode,
     bool starredOnly = false,
-    bool includeOngoing = true,
     bool includeMuted = false,
     int? fromMs,
     int? toMs,
@@ -82,7 +81,6 @@ class FakeNotistarApi implements NotistarApi {
         return false;
       }
       if (starredOnly && !r.isStarred) return false;
-      if (!includeOngoing && r.isOngoing) return false;
       if (packageName != null && r.packageName != packageName) return false;
       if (packageName == null) {
         if (filterMode == 'system_ui' && !r.isSystemUi) return false;
@@ -119,12 +117,10 @@ class FakeNotistarApi implements NotistarApi {
 
   @override
   Future<List<AppSummary>> getAppSummaries({
-    bool includeOngoing = true,
     bool onlyMuted = false,
   }) async {
     final grouped = <String, List<NotificationRecord>>{};
     for (final r in _records) {
-      if (!includeOngoing && r.isOngoing) continue;
       final muted = settings.ignoredPackages.contains(r.packageName);
       if (onlyMuted && !muted) continue;
       if (!onlyMuted && muted) continue;
@@ -187,29 +183,25 @@ class FakeNotistarApi implements NotistarApi {
   @override
   Future<CaptureSettings> updateSettings({
     bool? captureEnabled,
-    bool? ignoreOngoing,
-    bool? ignoreGroupSummary,
     bool? keepAliveEnabled,
     int? dedupWindowMs,
     String? togglePackageName,
     bool? toggleIgnored,
   }) async {
+    final next = Set<String>.from(settings.ignoredPackages);
     if (togglePackageName != null && toggleIgnored != null) {
-      final next = Set<String>.from(settings.ignoredPackages);
       if (toggleIgnored) {
         next.add(togglePackageName);
       } else {
         next.remove(togglePackageName);
       }
-      settings = CaptureSettings(
-        captureEnabled: settings.captureEnabled,
-        ignoreOngoing: settings.ignoreOngoing,
-        ignoreGroupSummary: settings.ignoreGroupSummary,
-        keepAliveEnabled: settings.keepAliveEnabled,
-        dedupWindowMs: settings.dedupWindowMs,
-        ignoredPackages: next,
-      );
     }
+    settings = CaptureSettings(
+      captureEnabled: captureEnabled ?? settings.captureEnabled,
+      keepAliveEnabled: keepAliveEnabled ?? settings.keepAliveEnabled,
+      dedupWindowMs: dedupWindowMs ?? settings.dedupWindowMs,
+      ignoredPackages: next,
+    );
     return settings;
   }
 
@@ -793,11 +785,16 @@ void main() {
     expect(find.text('WhatsApp'), findsNothing);
     expect(find.text('Phone'), findsOneWidget);
 
-    // Open Settings: verify bulk-delete options are removed, and Muted apps shows WhatsApp
+    // Open Settings: verify removed options stay absent, and Muted apps shows WhatsApp
     await tester.tap(find.text('Settings'));
     await tester.pumpAndSettle();
     expect(find.text('Clear archive'), findsNothing);
     expect(find.text('Delete unstarred older than 30 days'), findsNothing);
+    expect(find.text('Background Reliability Checklist'), findsNothing);
+    expect(find.text('Ignore ongoing notifications'), findsNothing);
+    expect(find.text('Ignore group summaries'), findsNothing);
+    expect(find.text('Capture incoming notifications'), findsOneWidget);
+    expect(find.text('Keep-alive foreground service'), findsOneWidget);
     await tester.scrollUntilVisible(find.text('Muted apps (1)'), 200);
     await tester.ensureVisible(find.text('Muted apps (1)'));
     await tester.pumpAndSettle();

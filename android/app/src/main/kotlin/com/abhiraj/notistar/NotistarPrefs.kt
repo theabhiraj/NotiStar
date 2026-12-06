@@ -6,8 +6,6 @@ import android.content.SharedPreferences
 object NotistarPrefs {
     private const val PREFS_NAME = "notistar_prefs"
     private const val KEY_CAPTURE_ENABLED = "capture_enabled"
-    private const val KEY_IGNORE_ONGOING = "ignore_ongoing"
-    private const val KEY_IGNORE_GROUP_SUMMARY = "ignore_group_summary"
     private const val KEY_KEEP_ALIVE_ENABLED = "keep_alive_enabled"
     private const val KEY_DEDUP_WINDOW_MS = "dedup_window_ms"
     private const val KEY_IGNORED_PACKAGES = "ignored_packages"
@@ -20,20 +18,6 @@ object NotistarPrefs {
 
     fun setCaptureEnabled(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_CAPTURE_ENABLED, enabled).apply()
-    }
-
-    fun isIgnoreOngoing(context: Context): Boolean =
-        prefs(context).getBoolean(KEY_IGNORE_ONGOING, false)
-
-    fun setIgnoreOngoing(context: Context, ignore: Boolean) {
-        prefs(context).edit().putBoolean(KEY_IGNORE_ONGOING, ignore).apply()
-    }
-
-    fun isIgnoreGroupSummary(context: Context): Boolean =
-        prefs(context).getBoolean(KEY_IGNORE_GROUP_SUMMARY, false)
-
-    fun setIgnoreGroupSummary(context: Context, ignore: Boolean) {
-        prefs(context).edit().putBoolean(KEY_IGNORE_GROUP_SUMMARY, ignore).apply()
     }
 
     fun isKeepAliveEnabled(context: Context): Boolean =
@@ -65,8 +49,6 @@ object NotistarPrefs {
 
     fun toMap(context: Context): Map<String, Any> = mapOf(
         "captureEnabled" to isCaptureEnabled(context),
-        "ignoreOngoing" to isIgnoreOngoing(context),
-        "ignoreGroupSummary" to isIgnoreGroupSummary(context),
         "keepAliveEnabled" to isKeepAliveEnabled(context),
         "dedupWindowMs" to getDedupWindowMs(context),
         "ignoredPackages" to getIgnoredPackages(context).sorted(),

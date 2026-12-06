@@ -22,7 +22,6 @@ abstract class NotistarApi {
     String? packageName,
     String? filterMode,
     bool starredOnly = false,
-    bool includeOngoing = true,
     bool includeMuted = false,
     int? fromMs,
     int? toMs,
@@ -33,7 +32,6 @@ abstract class NotistarApi {
     int limit = 200,
   });
   Future<List<AppSummary>> getAppSummaries({
-    bool includeOngoing = true,
     bool onlyMuted = false,
   });
   Future<ArchiveStats> getStats();
@@ -45,8 +43,6 @@ abstract class NotistarApi {
   Future<CaptureSettings> getSettings();
   Future<CaptureSettings> updateSettings({
     bool? captureEnabled,
-    bool? ignoreOngoing,
-    bool? ignoreGroupSummary,
     bool? keepAliveEnabled,
     int? dedupWindowMs,
     String? togglePackageName,
@@ -137,7 +133,6 @@ class MethodChannelNotistarApi implements NotistarApi {
     String? packageName,
     String? filterMode,
     bool starredOnly = false,
-    bool includeOngoing = true,
     bool includeMuted = false,
     int? fromMs,
     int? toMs,
@@ -151,7 +146,6 @@ class MethodChannelNotistarApi implements NotistarApi {
         'packageName': packageName,
         'filterMode': filterMode,
         'starredOnly': starredOnly,
-        'includeOngoing': includeOngoing,
         'includeMuted': includeMuted,
         'fromMs': fromMs,
         'toMs': toMs,
@@ -187,13 +181,11 @@ class MethodChannelNotistarApi implements NotistarApi {
 
   @override
   Future<List<AppSummary>> getAppSummaries({
-    bool includeOngoing = true,
     bool onlyMuted = false,
   }) async {
     final list = await _methodChannel.invokeMethod<List<dynamic>>(
       'getAppSummaries',
       {
-        'includeOngoing': includeOngoing,
         'onlyMuted': onlyMuted,
       },
     );
@@ -265,8 +257,6 @@ class MethodChannelNotistarApi implements NotistarApi {
   @override
   Future<CaptureSettings> updateSettings({
     bool? captureEnabled,
-    bool? ignoreOngoing,
-    bool? ignoreGroupSummary,
     bool? keepAliveEnabled,
     int? dedupWindowMs,
     String? togglePackageName,
@@ -274,8 +264,6 @@ class MethodChannelNotistarApi implements NotistarApi {
   }) async {
     final args = <String, dynamic>{};
     if (captureEnabled != null) args['captureEnabled'] = captureEnabled;
-    if (ignoreOngoing != null) args['ignoreOngoing'] = ignoreOngoing;
-    if (ignoreGroupSummary != null) args['ignoreGroupSummary'] = ignoreGroupSummary;
     if (keepAliveEnabled != null) args['keepAliveEnabled'] = keepAliveEnabled;
     if (dedupWindowMs != null) args['dedupWindowMs'] = dedupWindowMs;
     if (togglePackageName != null && toggleIgnored != null) {

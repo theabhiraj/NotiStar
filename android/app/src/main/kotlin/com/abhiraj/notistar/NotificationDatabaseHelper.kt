@@ -95,6 +95,9 @@ class NotificationDatabaseHelper private constructor(context: Context) :
             db.execSQL("ALTER TABLE $TABLE_NOTIFICATIONS ADD COLUMN $COL_DELETED_ORIGINAL_TEXT TEXT")
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_notif_deleted ON $TABLE_NOTIFICATIONS($COL_IS_DELETED_NOTICE)")
         }
+        if (oldVersion < 5) {
+            db.delete(TABLE_NOTIFICATIONS, "$COL_IS_GROUP_SUMMARY = 1", null)
+        }
     }
 
     @Synchronized
@@ -514,7 +517,6 @@ class NotificationDatabaseHelper private constructor(context: Context) :
         packageName: String?,
         filterMode: String?,
         starredOnly: Boolean,
-        includeOngoing: Boolean,
         excludedPackages: Set<String>,
         includeMuted: Boolean,
         fromMs: Long?,
@@ -553,9 +555,6 @@ class NotificationDatabaseHelper private constructor(context: Context) :
         }
         if (starredOnly) {
             whereClauses.add("$COL_IS_STARRED = 1")
-        }
-        if (!includeOngoing) {
-            whereClauses.add("$COL_IS_ONGOING = 0")
         }
         if (fromMs != null) {
             whereClauses.add("$COL_CAPTURED_AT >= ?")
@@ -659,15 +658,11 @@ class NotificationDatabaseHelper private constructor(context: Context) :
     }
 
     fun getAppSummaries(
-        includeOngoing: Boolean,
         excludedPackages: Set<String> = emptySet(),
         onlyPackages: Set<String>? = null,
     ): List<Map<String, Any?>> {
         val clauses = mutableListOf<String>()
         val args = mutableListOf<String>()
-        if (!includeOngoing) {
-            clauses.add("$COL_IS_ONGOING = 0")
-        }
         if (onlyPackages != null) {
             if (onlyPackages.isEmpty()) return emptyList()
             val placeholders = onlyPackages.joinToString(",") { "?" }
@@ -1108,7 +1103,7 @@ class NotificationDatabaseHelper private constructor(context: Context) :
 
     companion object {
         private const val DATABASE_NAME = "notistar.db"
-        private const val DATABASE_VERSION = 4
+        private const val DATABASE_VERSION = 5
         private const val TABLE_NOTIFICATIONS = "notifications"
         private const val TABLE_DELETED_CALL_KEYS = "deleted_call_keys"
 

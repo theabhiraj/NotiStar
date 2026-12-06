@@ -328,24 +328,18 @@ class ServiceStatus {
 class CaptureSettings {
   const CaptureSettings({
     required this.captureEnabled,
-    required this.ignoreOngoing,
-    required this.ignoreGroupSummary,
     required this.keepAliveEnabled,
     required this.dedupWindowMs,
     required this.ignoredPackages,
   });
 
   final bool captureEnabled;
-  final bool ignoreOngoing;
-  final bool ignoreGroupSummary;
   final bool keepAliveEnabled;
   final int dedupWindowMs;
   final Set<String> ignoredPackages;
 
   static const defaults = CaptureSettings(
     captureEnabled: true,
-    ignoreOngoing: false,
-    ignoreGroupSummary: false,
     keepAliveEnabled: true,
     dedupWindowMs: 1000,
     ignoredPackages: {},
@@ -358,8 +352,6 @@ class CaptureSettings {
         <String>{};
     return CaptureSettings(
       captureEnabled: map['captureEnabled'] != false,
-      ignoreOngoing: map['ignoreOngoing'] == true,
-      ignoreGroupSummary: map['ignoreGroupSummary'] == true,
       keepAliveEnabled: map['keepAliveEnabled'] != false,
       dedupWindowMs: (map['dedupWindowMs'] as num?)?.toInt() ?? 1000,
       ignoredPackages: pkgs,

@@ -287,7 +287,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         search: _searchQuery.trim().isEmpty ? null : _searchQuery.trim(),
         packageName: _selectedPackage,
         filterMode: _selectedPackage == null ? _filterMode : null,
-        includeOngoing: true,
         fromMs: _fromFilterMs(),
         toMs: _toFilterMs(),
       );
@@ -321,14 +320,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       limit: 200,
       offset: 0,
       starredOnly: true,
-      includeOngoing: true,
     );
     if (!mounted) return;
     setState(() => _starredNotifications = items);
   }
 
   Future<void> _loadApps() async {
-    final apps = await widget.api.getAppSummaries(includeOngoing: true);
+    final apps = await widget.api.getAppSummaries();
     if (!mounted) return;
     setState(() => _appSummaries = apps);
   }
@@ -554,7 +552,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _openAppPickerSheet() async {
-    final apps = await widget.api.getAppSummaries(includeOngoing: true);
+    final apps = await widget.api.getAppSummaries();
     if (!mounted) return;
     String query = '';
     await showModalBottomSheet<void>(
@@ -1410,23 +1408,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           shape: cardShape,
           child: Column(
             children: [
-              ListTile(
-                leading: Icon(
-                  _status.isHealthy
-                      ? Icons.verified_user_rounded
-                      : Icons.shield_outlined,
-                  color: _status.isHealthy ? Colors.green : Colors.orange,
-                ),
-                title: const Text('Background Reliability Checklist'),
-                subtitle: Text(
-                  _status.isHealthy
-                      ? 'Listener bound • Battery ${_status.batteryOptimizationIgnored ? "unrestricted" : "optimized"}'
-                      : 'Action needed to keep recording reliably',
-                ),
-                trailing: const Icon(Icons.chevron_right_rounded),
-                onTap: _openHealthSheet,
-              ),
-              const Divider(height: 1, indent: 16, endIndent: 16),
               SwitchListTile(
                 title: const Text('Capture incoming notifications'),
                 subtitle: const Text('Master switch for background archiving'),
@@ -1454,32 +1435,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                       _status = status;
                     });
                   }
-                },
-              ),
-              const Divider(height: 1, indent: 16, endIndent: 16),
-              SwitchListTile(
-                title: const Text('Ignore ongoing notifications'),
-                subtitle: const Text(
-                  'Skips music players, download progress bars, and persistent service banners',
-                ),
-                value: _settings.ignoreOngoing,
-                onChanged: (val) async {
-                  final updated =
-                      await widget.api.updateSettings(ignoreOngoing: val);
-                  if (mounted) setState(() => _settings = updated);
-                },
-              ),
-              const Divider(height: 1, indent: 16, endIndent: 16),
-              SwitchListTile(
-                title: const Text('Ignore group summaries'),
-                subtitle: const Text(
-                  'Avoids duplicate "3 new messages" summary cards when individual messages are captured',
-                ),
-                value: _settings.ignoreGroupSummary,
-                onChanged: (val) async {
-                  final updated =
-                      await widget.api.updateSettings(ignoreGroupSummary: val);
-                  if (mounted) setState(() => _settings = updated);
                 },
               ),
             ],
@@ -1552,7 +1507,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   Future<void> _openMutedAppsSheet() async {
     final mutedSummaries =
-        await widget.api.getAppSummaries(includeOngoing: true, onlyMuted: true);
+        await widget.api.getAppSummaries(onlyMuted: true);
     if (!mounted) return;
     final summaryByPkg = {
       for (final item in mutedSummaries) item.packageName: item,
@@ -2042,7 +1997,6 @@ class _MutedAppNotificationsSheetState
     final items = await widget.api.getNotifications(
       limit: 300,
       packageName: widget.packageName,
-      includeOngoing: true,
       includeMuted: true,
     );
     if (!mounted) return;

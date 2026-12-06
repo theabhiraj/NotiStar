@@ -128,10 +128,8 @@ class NotistarListenerService : NotificationListenerService() {
 
         val notification = sbn.notification ?: return
         val isOngoing = (notification.flags and Notification.FLAG_ONGOING_EVENT) != 0 || !sbn.isClearable
-        if (isOngoing && NotistarPrefs.isIgnoreOngoing(ctx)) return
-
         val isGroupSummary = (notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0
-        if (isGroupSummary && NotistarPrefs.isIgnoreGroupSummary(ctx)) return
+        if (isGroupSummary) return
 
         val extras = notification.extras ?: Bundle.EMPTY
         if (isOngoing) {

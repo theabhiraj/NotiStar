@@ -261,7 +261,6 @@ class MainActivity : FlutterActivity() {
                 val pkg = call.argument<String>("packageName")
                 val filterMode = call.argument<String>("filterMode")
                 val starredOnly = call.argument<Boolean>("starredOnly") ?: false
-                val includeOngoing = call.argument<Boolean>("includeOngoing") ?: true
                 val includeMuted = call.argument<Boolean>("includeMuted") ?: false
                 val fromMs = call.argument<Number>("fromMs")?.toLong()
                 val toMs = call.argument<Number>("toMs")?.toLong()
@@ -275,7 +274,6 @@ class MainActivity : FlutterActivity() {
                         packageName = pkg,
                         filterMode = filterMode,
                         starredOnly = starredOnly,
-                        includeOngoing = includeOngoing,
                         excludedPackages = excluded,
                         includeMuted = includeMuted,
                         fromMs = fromMs,
@@ -298,12 +296,10 @@ class MainActivity : FlutterActivity() {
                 }
             }
             "getAppSummaries" -> {
-                val includeOngoing = call.argument<Boolean>("includeOngoing") ?: true
                 val onlyMuted = call.argument<Boolean>("onlyMuted") ?: false
                 val ignored = NotistarPrefs.getIgnoredPackages(this)
                 runAsync(result) {
                     NotificationDatabaseHelper.getInstance(this).getAppSummaries(
-                        includeOngoing = includeOngoing,
                         excludedPackages = if (onlyMuted) emptySet() else ignored,
                         onlyPackages = if (onlyMuted) ignored else null,
                     )
@@ -362,12 +358,6 @@ class MainActivity : FlutterActivity() {
             "updateSettings" -> {
                 call.argument<Boolean>("captureEnabled")?.let {
                     NotistarPrefs.setCaptureEnabled(this, it)
-                }
-                call.argument<Boolean>("ignoreOngoing")?.let {
-                    NotistarPrefs.setIgnoreOngoing(this, it)
-                }
-                call.argument<Boolean>("ignoreGroupSummary")?.let {
-                    NotistarPrefs.setIgnoreGroupSummary(this, it)
                 }
                 call.argument<Boolean>("keepAliveEnabled")?.let { enabled ->
                     NotistarPrefs.setKeepAliveEnabled(this, enabled)
