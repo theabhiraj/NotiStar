@@ -1,23 +1,32 @@
 import 'dart:async';
-import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:notistar/main.dart';
 import 'package:notistar/models/notification_models.dart';
 import 'package:notistar/services/notistar_bridge.dart';
 import 'package:notistar/utils/formatters.dart';
+import 'package:notistar/utils/search_matcher.dart';
 import 'package:notistar/widgets/notification_detail_sheet.dart';
 
 class FakeNotistarApi implements NotistarApi {
   FakeNotistarApi({
     required this.status,
     List<NotificationRecord>? initialRecords,
+    this.screenTimeReportBuilder,
   }) : _records = List.of(initialRecords ?? []);
 
   ServiceStatus status;
   CaptureSettings settings = CaptureSettings.defaults;
+  int moveTaskToBackCalls = 0;
+  int openUsageAccessSettingsCalls = 0;
+  int openAccessibilitySettingsCalls = 0;
+  int dailyScreenGoalMinutes = 0;
+  bool strictLimitMode = false;
+  final Map<String, int> appScreenGoals = {};
+  ScreenTimeReport Function(int dayOffset)? screenTimeReportBuilder;
   final List<NotificationRecord> _records;
   final StreamController<Map<dynamic, dynamic>> _eventController =
       StreamController<Map<dynamic, dynamic>>.broadcast();
@@ -64,40 +73,110 @@ class FakeNotistarApi implements NotistarApi {
   @override
   Future<int> syncCallLog() async => 0;
 
+  List<NotificationRecord> _queryFiltered({
+    String? search,
+    String? searchField,
+    String? packageName,
+    List<String>? packageNames,
+    String? filterMode,
+    bool starredOnly = false,
+    bool includeMuted = false,
+    int? fromMs,
+    int? toMs,
+    String? sortOrder,
+  }) {
+    final targetPkgs = <String>{
+      if (packageName != null && packageName.isNotEmpty) packageName,
+      if (packageNames != null) ...packageNames.where((p) => p.isNotEmpty),
+    };
+
+    final filtered = _records.where((r) {
+      if (!includeMuted && settings.ignoredPackages.contains(r.packageName)) {
+        return false;
+      }
+      if (starredOnly && !r.isStarred) return false;
+      if (targetPkgs.isNotEmpty && !targetPkgs.contains(r.packageName)) {
+        return false;
+      }
+      if (filterMode == 'system_ui' && !r.isSystemUi) return false;
+      if (filterMode == 'calls' && !r.isCall) return false;
+      if (filterMode == 'deleted' && !r.isDeletedNotice) return false;
+      if (fromMs != null && r.capturedAt < fromMs) return false;
+      if (toMs != null && r.capturedAt > toMs) return false;
+      if (search != null && search.trim().isNotEmpty) {
+        if (!matchesNotificationRecord(
+          r,
+          search,
+          searchField: searchField ?? 'all',
+        )) {
+          return false;
+        }
+      }
+      return true;
+    }).toList();
+
+    filtered.sort((a, b) {
+      final cmp = sortOrder == 'oldest'
+          ? a.capturedAt.compareTo(b.capturedAt)
+          : b.capturedAt.compareTo(a.capturedAt);
+      if (cmp != 0) return cmp;
+      return sortOrder == 'oldest' ? a.id.compareTo(b.id) : b.id.compareTo(a.id);
+    });
+    return filtered;
+  }
+
   @override
   Future<List<NotificationRecord>> getNotifications({
     int limit = 100,
     offset = 0,
     String? search,
+    String? searchField,
     String? packageName,
+    List<String>? packageNames,
+    String? filterMode,
+    bool starredOnly = false,
+    bool includeMuted = false,
+    int? fromMs,
+    int? toMs,
+    String? sortOrder,
+  }) async {
+    return _queryFiltered(
+      search: search,
+      searchField: searchField,
+      packageName: packageName,
+      packageNames: packageNames,
+      filterMode: filterMode,
+      starredOnly: starredOnly,
+      includeMuted: includeMuted,
+      fromMs: fromMs,
+      toMs: toMs,
+      sortOrder: sortOrder,
+    );
+  }
+
+  @override
+  Future<int> countNotifications({
+    String? search,
+    String? searchField,
+    String? packageName,
+    List<String>? packageNames,
     String? filterMode,
     bool starredOnly = false,
     bool includeMuted = false,
     int? fromMs,
     int? toMs,
   }) async {
-    return _records.where((r) {
-      if (!includeMuted && settings.ignoredPackages.contains(r.packageName)) {
-        return false;
-      }
-      if (starredOnly && !r.isStarred) return false;
-      if (packageName != null && r.packageName != packageName) return false;
-      if (packageName == null) {
-        if (filterMode == 'system_ui' && !r.isSystemUi) return false;
-        if (filterMode == 'calls' && !r.isCall) return false;
-        if (filterMode == 'deleted' && !r.isDeletedNotice) return false;
-      }
-      if (fromMs != null && r.capturedAt < fromMs) return false;
-      if (toMs != null && r.capturedAt > toMs) return false;
-      if (search != null && search.isNotEmpty) {
-        final q = search.toLowerCase();
-        final match = r.appName.toLowerCase().contains(q) ||
-            r.displayTitle.toLowerCase().contains(q) ||
-            r.displayBody.toLowerCase().contains(q);
-        if (!match) return false;
-      }
-      return true;
-    }).toList();
+    return _queryFiltered(
+      search: search,
+      searchField: searchField,
+      packageName: packageName,
+      packageNames: packageNames,
+      filterMode: filterMode,
+      starredOnly: starredOnly,
+      includeMuted: includeMuted,
+      fromMs: fromMs,
+      toMs: toMs,
+    ).length;
   }
 
   @override
@@ -209,6 +288,69 @@ class FakeNotistarApi implements NotistarApi {
   Future<Uint8List?> getAppIcon(String packageName) async => null;
 
   @override
+  Future<void> moveTaskToBack() async {
+    moveTaskToBackCalls += 1;
+  }
+
+  @override
+  Future<bool> openUsageAccessSettings() async {
+    openUsageAccessSettingsCalls += 1;
+    return true;
+  }
+
+  @override
+  Future<bool> openAccessibilitySettings() async {
+    openAccessibilitySettingsCalls += 1;
+    return true;
+  }
+
+  @override
+  Future<ScreenTimeReport> getScreenTimeReport({
+    int dayOffset = 0,
+    int? dayStartMs,
+  }) async {
+    if (screenTimeReportBuilder != null) {
+      return screenTimeReportBuilder!(dayOffset);
+    }
+    return ScreenTimeReport(
+      usageAccessGranted: true,
+      dayOffset: dayOffset,
+      dayStartMs: dayStartMs ?? DateTime.now().millisecondsSinceEpoch,
+      dayEndMs: DateTime.now().millisecondsSinceEpoch,
+      totalScreenTimeMs: 0,
+      unlockCount: 0,
+      launchCount: 0,
+      notificationCount: _records.length,
+      dailyGoalMinutes: dailyScreenGoalMinutes,
+      strictLimitMode: strictLimitMode,
+      dailyTotals: const [],
+      hourlyMs: List<int>.filled(24, 0),
+      apps: const [],
+    );
+  }
+
+  @override
+  Future<bool> setScreenTimeGoal({
+    String? packageName,
+    required int goalMinutes,
+  }) async {
+    if (packageName == null || packageName.isEmpty) {
+      dailyScreenGoalMinutes = goalMinutes;
+    } else if (goalMinutes <= 0) {
+      appScreenGoals.remove(packageName);
+    } else {
+      appScreenGoals[packageName] = goalMinutes;
+    }
+    return true;
+  }
+
+  @override
+  Future<bool> setStrictLimitMode(bool strict) async {
+    strictLimitMode = strict;
+    return true;
+  }
+
+  @override
   Future<ExportResult> exportJson() async =>
       const ExportResult(exported: true, cancelled: false, count: 0);
 
@@ -293,8 +435,8 @@ void main() {
     expect(find.text('Mom'), findsOneWidget);
     expect(find.text('Call me when free'), findsOneWidget);
 
-    // Toggle star
-    await tester.tap(find.byIcon(Icons.star_outline_rounded).first);
+    // Toggle star on notification card
+    await tester.tap(find.byTooltip('Star').first);
     await tester.pumpAndSettle();
     expect(find.byIcon(Icons.star_rounded), findsOneWidget);
 
@@ -420,17 +562,24 @@ void main() {
     await tester.pumpAndSettle();
 
     // All visible initially + call ended duration shown
-    expect(find.text('USB charging this device'), findsOneWidget);
-    expect(find.text('Mom'), findsOneWidget);
     expect(find.text('See you at 5'), findsOneWidget);
+    expect(find.text('Mom'), findsOneWidget);
     expect(find.textContaining('1m 15s'), findsOneWidget);
-
-    // System UI chip
-    await tester.tap(find.widgetWithText(ChoiceChip, 'System UI'));
-    await tester.pumpAndSettle();
+    await tester.scrollUntilVisible(
+      find.text('USB charging this device'),
+      120,
+      scrollable: find
+          .descendant(
+            of: find.byType(ListView),
+            matching: find.byType(Scrollable),
+          )
+          .first,
+    );
     expect(find.text('USB charging this device'), findsOneWidget);
-    expect(find.text('Mom'), findsNothing);
-    expect(find.text('See you at 5'), findsNothing);
+
+    // Deleted & System UI chips are removed from quick filter strip
+    expect(find.widgetWithText(ChoiceChip, 'System UI'), findsNothing);
+    expect(find.widgetWithText(ChoiceChip, 'Deleted'), findsNothing);
 
     // Calls chip
     await tester.tap(find.widgetWithText(ChoiceChip, 'Calls'));
@@ -439,8 +588,10 @@ void main() {
     expect(find.text('USB charging this device'), findsNothing);
     expect(find.text('See you at 5'), findsNothing);
 
-    // Pick specific app (WhatsApp)
-    await tester.tap(find.text('Pick app'));
+    // Merged Apps view inside Feed -> filter to WhatsApp (combines with or resets filter cleanly)
+    await tester.tap(find.widgetWithText(ChoiceChip, 'All'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(ChoiceChip, 'Apps (3)'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('WhatsApp').last);
     await tester.pumpAndSettle();
@@ -504,16 +655,36 @@ void main() {
 
     expect(find.textContaining('1m 5s'), findsOneWidget);
 
-    // Long-press enters selection mode and enables batch delete
-    await tester.longPress(find.text('Dad'));
-    await tester.pumpAndSettle();
-    expect(find.text('1 selected'), findsOneWidget);
+    // Select-to-delete button is completely removed
+    expect(find.byTooltip('Select to delete'), findsNothing);
 
-    await tester.tap(find.byTooltip('Delete selected'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.widgetWithText(FilledButton, 'Delete'));
-    await tester.pumpAndSettle();
-    expect(find.text('Dad'), findsNothing);
+    // Long-press copies text cleanly instead of entering selection/delete mode
+    String? copiedText;
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      SystemChannels.platform,
+      (call) async {
+        if (call.method == 'Clipboard.setData') {
+          copiedText = (call.arguments as Map)['text'] as String?;
+        }
+        return null;
+      },
+    );
+    addTearDown(() {
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        null,
+      );
+    });
+
+    await tester.longPress(find.text('Dad'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(copiedText, contains('Dad'));
+    expect(copiedText, contains('Ongoing call'));
+    expect(find.text('Copied to clipboard'), findsOneWidget);
+    expect(find.text('1 selected'), findsNothing);
+    expect(find.byTooltip('Delete selected'), findsNothing);
+    expect(find.text('Dad'), findsOneWidget);
   });
 
   testWidgets('Missed calls and unanswered outgoing calls never show fake answered duration',
@@ -762,7 +933,7 @@ void main() {
     expect(find.text('Delete'), findsNothing);
     expect(find.text('Call history • Sister'), findsOneWidget);
 
-    // Open Person Call History sheet
+    // Open Person Call History sheet from detail sheet
     await tester.tap(find.text('Call history • Sister'));
     await tester.pumpAndSettle();
     expect(find.text('Talk time'), findsOneWidget);
@@ -772,6 +943,18 @@ void main() {
     await tester.pumpAndSettle();
 
     // Mute WhatsApp via icon-only button (no "Mute app" text button in detail sheet)
+    await tester.scrollUntilVisible(
+      find.text('Group Chat'),
+      120,
+      scrollable: find
+          .descendant(
+            of: find.byType(ListView),
+            matching: find.byType(Scrollable),
+          )
+          .first,
+    );
+    await tester.ensureVisible(find.text('Group Chat'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('Group Chat'));
     await tester.pumpAndSettle();
     expect(find.text('Mute app'), findsNothing);
@@ -780,13 +963,14 @@ void main() {
 
     expect(find.text('Group Chat'), findsNothing);
 
-    await tester.tap(find.text('Apps'));
+    // Switch to merged Apps view in Feed: WhatsApp is hidden, Phone stays visible
+    await tester.tap(find.widgetWithText(ChoiceChip, 'Apps (1)'));
     await tester.pumpAndSettle();
     expect(find.text('WhatsApp'), findsNothing);
     expect(find.text('Phone'), findsOneWidget);
 
-    // Open Settings: verify removed options stay absent, and Muted apps shows WhatsApp
-    await tester.tap(find.text('Settings'));
+    // Open Settings from Feed header: verify removed options stay absent, and Muted apps shows WhatsApp
+    await tester.tap(find.byTooltip('Settings'));
     await tester.pumpAndSettle();
     expect(find.text('Clear archive'), findsNothing);
     expect(find.text('Delete unstarred older than 30 days'), findsNothing);
@@ -804,6 +988,7 @@ void main() {
     await tester.tap(find.text('WhatsApp'));
     await tester.pumpAndSettle();
     expect(find.text('Group Chat'), findsOneWidget);
+    expect(find.byTooltip('Select to delete'), findsNothing);
   });
 
   testWidgets('Displays recovered deleted WhatsApp/Telegram messages and header All-from-app icon',
@@ -861,8 +1046,12 @@ void main() {
     expect(find.text('Original deleted message:'), findsOneWidget);
     expect(find.text('Meet me at 7 PM near station'), findsOneWidget);
 
-    // Filter by Deleted chip
-    await tester.tap(find.widgetWithText(ChoiceChip, 'Deleted'));
+    // Search natively finds recovered deleted message text
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Search notifications...'),
+      'station',
+    );
+    await tester.testTextInput.receiveAction(TextInputAction.search);
     await tester.pumpAndSettle();
     expect(find.text('Alex'), findsOneWidget);
     expect(find.text('Sam'), findsNothing);
@@ -941,22 +1130,69 @@ void main() {
     await tester.pumpWidget(NotistarApp(api: api));
     await tester.pumpAndSettle();
 
-    // Starred tab search
-    await tester.tap(find.text('Starred'));
+    // Verify only 2 bottom navigation tabs (Feed & Screen Time)
+    expect(
+      find.descendant(
+        of: find.byType(NavigationBar),
+        matching: find.text('Feed'),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(
+        of: find.byType(NavigationBar),
+        matching: find.text('Screen Time'),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(
+        of: find.byType(NavigationBar),
+        matching: find.text('Starred'),
+      ),
+      findsNothing,
+    );
+    expect(
+      find.descendant(
+        of: find.byType(NavigationBar),
+        matching: find.text('Apps'),
+      ),
+      findsNothing,
+    );
+    expect(
+      find.descendant(
+        of: find.byType(NavigationBar),
+        matching: find.text('Settings'),
+      ),
+      findsNothing,
+    );
+
+    // Header Starred toggle (between Listening pill and Settings icon) filters Feed to starred items
+    final listeningCenter = tester.getCenter(find.text('Listening'));
+    final starCenter = tester.getCenter(find.byTooltip('Starred'));
+    final settingsCenter = tester.getCenter(find.byTooltip('Settings'));
+    expect(listeningCenter.dx, lessThan(starCenter.dx));
+    expect(starCenter.dx, lessThan(settingsCenter.dx));
+
+    await tester.tap(find.byTooltip('Starred'));
     await tester.pumpAndSettle();
     expect(find.text('Important starred message'), findsOneWidget);
     expect(find.text('Boarding pass attached'), findsOneWidget);
+    expect(find.text('Sent you a snap'), findsNothing);
 
     await tester.enterText(
-      find.widgetWithText(TextField, 'Search starred notifications...'),
+      find.widgetWithText(TextField, 'Search notifications...'),
       'Boarding',
     );
+    await tester.testTextInput.receiveAction(TextInputAction.search);
     await tester.pumpAndSettle();
     expect(find.text('Boarding pass attached'), findsOneWidget);
     expect(find.text('Important starred message'), findsNothing);
 
-    // Apps tab search
-    await tester.tap(find.text('Apps'));
+    // Clear search and Starred filter, then open merged Apps view
+    await tester.tap(find.widgetWithText(TextButton, 'Reset'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(ChoiceChip, 'Apps (3)'));
     await tester.pumpAndSettle();
     expect(find.text('WhatsApp'), findsOneWidget);
     expect(find.text('Gmail'), findsOneWidget);
@@ -970,7 +1206,7 @@ void main() {
     expect(find.text('Snapchat'), findsOneWidget);
     expect(find.text('WhatsApp'), findsNothing);
 
-    // Mute Snapchat from Apps tab, then simulate a NEW Snapchat notification arriving in background
+    // Mute Snapchat from merged Apps view, then simulate a NEW Snapchat notification arriving in background
     await tester.tap(find.byTooltip('Mute app'));
     await tester.pumpAndSettle();
     expect(find.text('Snapchat'), findsNothing);
@@ -1006,13 +1242,15 @@ void main() {
     });
     await tester.pumpAndSettle();
 
-    // Still hidden from Feed
-    await tester.tap(find.text('Feed'));
+    // Still hidden from Feed timeline
+    await tester.tap(find.byTooltip('Clear search'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(ChoiceChip, 'All'));
     await tester.pumpAndSettle();
     expect(find.text('New muted snap while muted'), findsNothing);
 
-    // Visible & searchable inside Settings -> Muted apps -> Snapchat
-    await tester.tap(find.text('Settings'));
+    // Visible & searchable inside Settings (opened from Feed header) -> Muted apps -> Snapchat
+    await tester.tap(find.byTooltip('Settings'));
     await tester.pumpAndSettle();
     await tester.scrollUntilVisible(find.text('Muted apps (1)'), 200);
     await tester.ensureVisible(find.text('Muted apps (1)'));
@@ -1032,5 +1270,581 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('New muted snap while muted'), findsOneWidget);
     expect(find.text('Sent you a snap'), findsNothing);
+  });
+
+  testWidgets(
+      'Clean quick filters, isolated Apps search, DateFilterSheet, and multi-token search work together cleanly',
+      (tester) async {
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final api = FakeNotistarApi(
+      status: const ServiceStatus(
+        notificationAccessGranted: true,
+        listenerConnected: true,
+        batteryOptimizationIgnored: true,
+        keepAliveRunning: true,
+        postNotificationsGranted: true,
+        callLogGranted: true,
+        androidSdkInt: 34,
+        manufacturer: 'Samsung',
+        model: 'Galaxy',
+      ),
+      initialRecords: [
+        NotificationRecord(
+          id: 601,
+          packageName: 'com.whatsapp',
+          appName: 'WhatsApp',
+          title: 'Abhiraj',
+          text: 'Where are you right now?',
+          postedAt: nowMs - 60000,
+          capturedAt: nowMs - 60000,
+          isOngoing: false,
+          isGroupSummary: false,
+          isStarred: true,
+        ),
+        NotificationRecord(
+          id: 602,
+          packageName: 'com.google.android.apps.messaging',
+          appName: 'Messages',
+          title: 'Abhiraj',
+          text: 'Your OTP is 123456',
+          postedAt: nowMs - 30000,
+          capturedAt: nowMs - 30000,
+          isOngoing: false,
+          isGroupSummary: false,
+          isStarred: false,
+        ),
+        NotificationRecord(
+          id: 603,
+          packageName: 'com.google.android.apps.messaging',
+          appName: 'Messages',
+          title: 'SBI Bank',
+          text: 'Your OTP is 789012',
+          postedAt: nowMs,
+          capturedAt: nowMs,
+          isOngoing: false,
+          isGroupSummary: false,
+          isStarred: false,
+        ),
+      ],
+    );
+    addTearDown(api.dispose);
+
+    await tester.pumpWidget(NotistarApp(api: api));
+    await tester.pumpAndSettle();
+
+    // Advanced search button is removed; quick chips remain clean
+    expect(find.byTooltip('Advanced search'), findsNothing);
+
+    // Selecting Today deselects All; tapping All clears Today
+    await tester.tap(find.widgetWithText(FilterChip, 'Today'));
+    await tester.pumpAndSettle();
+    expect(find.text('See all'), findsNothing);
+    expect(
+      tester.widget<ChoiceChip>(find.widgetWithText(ChoiceChip, 'All')).selected,
+      isFalse,
+    );
+    await tester.tap(find.widgetWithText(ChoiceChip, 'All'));
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<ChoiceChip>(find.widgetWithText(ChoiceChip, 'All')).selected,
+      isTrue,
+    );
+
+    // Typing a message query ("Abhiraj") matches across WhatsApp & Messages without confusing app strip
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Search notifications...'),
+      'Abhiraj',
+    );
+    await tester.testTextInput.receiveAction(TextInputAction.search);
+    await tester.pumpAndSettle();
+    expect(find.text('Where are you right now?'), findsOneWidget);
+    expect(find.text('Your OTP is 123456'), findsOneWidget);
+
+    // Opening Apps (2) while searching "Abhiraj" STILL lists ALL apps (not filtered by "Abhiraj")
+    await tester.tap(find.widgetWithText(ChoiceChip, 'Apps (2)'));
+    await tester.pumpAndSettle();
+    expect(find.text('WhatsApp'), findsOneWidget);
+    expect(find.text('Messages'), findsOneWidget);
+
+    // Selecting WhatsApp filters the existing "Abhiraj" message query strictly inside WhatsApp
+    await tester.tap(find.text('WhatsApp'));
+    await tester.pumpAndSettle();
+    expect(find.text('Where are you right now?'), findsOneWidget);
+    expect(find.text('Your OTP is 123456'), findsNothing);
+    expect(find.text('See all'), findsNothing);
+
+    await tester.tap(find.widgetWithText(TextButton, 'Reset'));
+    await tester.pumpAndSettle();
+
+    // Multi-token & -exclude queries still work natively in the search bar
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Search notifications...'),
+      'otp -123456',
+    );
+    await tester.testTextInput.receiveAction(TextInputAction.search);
+    await tester.pumpAndSettle();
+    expect(find.text('1 result'), findsOneWidget);
+    expect(find.text('SBI Bank'), findsOneWidget);
+    expect(find.text('Your OTP is 123456'), findsNothing);
+
+    await tester.tap(find.widgetWithText(TextButton, 'Reset'));
+    await tester.pumpAndSettle();
+
+    // Tapping Date opens sleek Filter by Date sheet supporting Single day, Custom range, and presets
+    await tester.tap(find.widgetWithText(ActionChip, 'Date'));
+    await tester.pumpAndSettle();
+    expect(find.text('Filter by Date'), findsOneWidget);
+    expect(find.text('Single day'), findsOneWidget);
+    expect(find.text('Custom range'), findsOneWidget);
+
+    // Switch to Custom range card view, then pick Last 7 days quick preset
+    await tester.tap(find.text('Custom range'));
+    await tester.pumpAndSettle();
+    expect(find.text('From'), findsOneWidget);
+    expect(find.text('To'), findsOneWidget);
+
+    await tester.tap(find.text('Last 7 days'));
+    await tester.pumpAndSettle();
+    expect(find.widgetWithText(InputChip, 'Last 7 days'), findsOneWidget);
+
+    await tester.tap(find.widgetWithText(TextButton, 'Reset'));
+    await tester.pumpAndSettle();
+    expect(find.text('SBI Bank'), findsOneWidget);
+    expect(find.text('Where are you right now?'), findsOneWidget);
+  });
+
+  testWidgets('Renders Feed cleanly with high-contrast text and chips in both Light and Dark modes',
+      (tester) async {
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final api = FakeNotistarApi(
+      status: const ServiceStatus(
+        notificationAccessGranted: true,
+        listenerConnected: true,
+        batteryOptimizationIgnored: true,
+        keepAliveRunning: true,
+        postNotificationsGranted: true,
+        callLogGranted: true,
+        androidSdkInt: 34,
+        manufacturer: 'Samsung',
+        model: 'Galaxy',
+      ),
+      initialRecords: [
+        NotificationRecord(
+          id: 701,
+          packageName: 'com.whatsapp',
+          appName: 'WhatsApp',
+          title: 'Ananya Sharma',
+          text: 'Hey! Did you get the project notes?',
+          postedAt: nowMs,
+          capturedAt: nowMs,
+          isOngoing: false,
+          isGroupSummary: false,
+          isStarred: false,
+        ),
+      ],
+    );
+    addTearDown(api.dispose);
+
+    // Verify Light mode (including unselected Calls / Today / Date chip text contrast)
+    await tester.pumpWidget(
+      MediaQuery(
+        data: const MediaQueryData(
+          size: Size(800, 600),
+          platformBrightness: Brightness.light,
+        ),
+        child: NotistarApp(api: api),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final lightTheme = Theme.of(tester.element(find.text('Ananya Sharma')));
+    expect(lightTheme.brightness, Brightness.light);
+    expect(lightTheme.colorScheme.onSurface.computeLuminance(), lessThan(0.15));
+    expect(
+      lightTheme.colorScheme.onSurfaceVariant.computeLuminance(),
+      lessThan(0.25),
+    );
+    for (final chipFinder in [
+      find.descendant(
+        of: find.widgetWithText(ChoiceChip, 'Calls'),
+        matching: find.text('Calls'),
+      ),
+      find.descendant(
+        of: find.widgetWithText(FilterChip, 'Today'),
+        matching: find.text('Today'),
+      ),
+      find.descendant(
+        of: find.widgetWithText(ActionChip, 'Date'),
+        matching: find.text('Date'),
+      ),
+    ]) {
+      final style = DefaultTextStyle.of(tester.element(chipFinder)).style;
+      expect(style.color, isNotNull);
+      expect(style.color!.computeLuminance(), lessThan(0.15));
+    }
+    expect(find.text('NotiStar'), findsOneWidget);
+    expect(find.text('Ananya Sharma'), findsOneWidget);
+
+    // Verify Dark mode
+    await tester.pumpWidget(
+      MediaQuery(
+        data: const MediaQueryData(
+          size: Size(800, 600),
+          platformBrightness: Brightness.dark,
+        ),
+        child: NotistarApp(api: api),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final darkTheme = Theme.of(tester.element(find.text('Ananya Sharma')));
+    expect(darkTheme.brightness, Brightness.dark);
+    expect(darkTheme.colorScheme.onSurface.computeLuminance(), greaterThan(0.75));
+    for (final chipFinder in [
+      find.descendant(
+        of: find.widgetWithText(ChoiceChip, 'Calls'),
+        matching: find.text('Calls'),
+      ),
+      find.descendant(
+        of: find.widgetWithText(FilterChip, 'Today'),
+        matching: find.text('Today'),
+      ),
+      find.descendant(
+        of: find.widgetWithText(ActionChip, 'Date'),
+        matching: find.text('Date'),
+      ),
+    ]) {
+      final style = DefaultTextStyle.of(tester.element(chipFinder)).style;
+      expect(style.color, isNotNull);
+      expect(style.color!.computeLuminance(), greaterThan(0.75));
+    }
+    expect(find.text('NotiStar'), findsOneWidget);
+    expect(find.text('Listening'), findsOneWidget);
+    expect(find.text('Today'), findsWidgets);
+    expect(find.text('Ananya Sharma'), findsOneWidget);
+    expect(
+      find.widgetWithText(TextField, 'Search notifications...'),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('16. Back button steps through Screen Time, Apps, filters, then backgrounds app',
+      (tester) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final api = FakeNotistarApi(
+      status: const ServiceStatus(
+        notificationAccessGranted: true,
+        listenerConnected: true,
+        batteryOptimizationIgnored: true,
+        keepAliveRunning: true,
+        postNotificationsGranted: true,
+        callLogGranted: true,
+        androidSdkInt: 34,
+        manufacturer: 'Google',
+        model: 'Pixel 8',
+      ),
+      initialRecords: [
+        NotificationRecord(
+          id: 1,
+          notificationKey: 'wa_1',
+          packageName: 'com.whatsapp',
+          appName: 'WhatsApp',
+          title: 'Ananya Sharma',
+          text: 'Hey!',
+          capturedAt: now,
+          postedAt: now,
+          isOngoing: false,
+          isGroupSummary: false,
+          isStarred: true,
+        ),
+        NotificationRecord(
+          id: 2,
+          notificationKey: 'call_1',
+          packageName: 'com.google.android.dialer',
+          appName: 'Phone',
+          title: 'Papa',
+          text: 'Missed call',
+          capturedAt: now - 1000,
+          postedAt: now - 1000,
+          category: 'call',
+          isOngoing: false,
+          isGroupSummary: false,
+          isStarred: false,
+        ),
+      ],
+    );
+    addTearDown(api.dispose);
+
+    await tester.pumpWidget(NotistarApp(api: api));
+    await tester.pumpAndSettle();
+
+    // Activate Calls filter -> go to Apps view -> switch to Screen Time tab
+    await tester.tap(find.widgetWithText(ChoiceChip, 'Calls'));
+    await tester.pumpAndSettle();
+    expect(find.text('Ananya Sharma'), findsNothing);
+    expect(find.text('Papa'), findsOneWidget);
+
+    await tester.tap(find.text('Apps (2)'));
+    await tester.pumpAndSettle();
+    expect(find.text('Search apps...'), findsOneWidget);
+
+    await tester.tap(find.text('Screen Time'));
+    await tester.pumpAndSettle();
+    expect(find.text('Daily overview'), findsOneWidget);
+    expect(api.moveTaskToBackCalls, 0);
+
+    // 1st Back: Screen Time -> Feed (still on Apps view)
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.text('Search apps...'), findsOneWidget);
+    expect(api.moveTaskToBackCalls, 0);
+
+    // 2nd Back: Apps view -> Feed timeline (Calls filter still active)
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.text('Papa'), findsOneWidget);
+    expect(find.text('Ananya Sharma'), findsNothing);
+    expect(api.moveTaskToBackCalls, 0);
+
+    // 3rd Back: Clear active filters -> Clean Feed timeline
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.text('Ananya Sharma'), findsOneWidget);
+    expect(find.text('Papa'), findsOneWidget);
+    expect(api.moveTaskToBackCalls, 0);
+
+    // 4th Back: On clean root Feed -> backgrounds task instead of exiting
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(api.moveTaskToBackCalls, 1);
+  });
+
+  testWidgets('17. Screen Time tab handles setup, Digital Wellbeing stats, day bar selection, and app Feed jump',
+      (tester) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    var granted = false;
+
+    late FakeNotistarApi api;
+    api = FakeNotistarApi(
+      status: const ServiceStatus(
+        notificationAccessGranted: true,
+        listenerConnected: true,
+        batteryOptimizationIgnored: true,
+        keepAliveRunning: true,
+        postNotificationsGranted: true,
+        callLogGranted: true,
+        androidSdkInt: 34,
+        manufacturer: 'Google',
+        model: 'Pixel 8',
+      ),
+      initialRecords: [
+        NotificationRecord(
+          id: 10,
+          packageName: 'com.whatsapp',
+          appName: 'WhatsApp',
+          title: 'Ananya',
+          text: 'See you soon',
+          capturedAt: now,
+          postedAt: now,
+          isOngoing: false,
+          isGroupSummary: false,
+          isStarred: false,
+        ),
+        NotificationRecord(
+          id: 11,
+          packageName: 'com.google.android.youtube',
+          appName: 'YouTube',
+          title: 'New upload',
+          text: 'Flutter Devlog',
+          capturedAt: now - 1000,
+          postedAt: now - 1000,
+          isOngoing: false,
+          isGroupSummary: false,
+          isStarred: false,
+        ),
+      ],
+      screenTimeReportBuilder: (dayOffset) {
+        if (!granted) {
+          return ScreenTimeReport.empty;
+        }
+        final isToday = dayOffset == 0;
+        final sessionStart = now - (45 * 60000);
+        return ScreenTimeReport(
+          usageAccessGranted: true,
+          appBlockerEnabled: true,
+          strictLimitMode: api.strictLimitMode,
+          dayOffset: dayOffset,
+          dayStartMs: now - (dayOffset * 86400000),
+          dayEndMs: now,
+          totalScreenTimeMs: isToday ? (195 * 60000) : (90 * 60000),
+          unlockCount: isToday ? 42 : 19,
+          launchCount: isToday ? 18 : 9,
+          notificationCount: isToday ? 27 : 10,
+          dailyGoalMinutes: api.dailyScreenGoalMinutes,
+          longestSessionMs: isToday ? 45 * 60000 : 22 * 60000,
+          longestSessionPackage: 'com.whatsapp',
+          longestSessionAppName: 'WhatsApp',
+          dailyTotals: [
+            ScreenTimeDailyTotal(
+              dayOffset: 1,
+              dayStartMs: now - 86400000,
+              label: 'Yest',
+              totalMs: 90 * 60000,
+              unlockCount: 19,
+            ),
+            ScreenTimeDailyTotal(
+              dayOffset: 0,
+              dayStartMs: now,
+              label: 'Today',
+              totalMs: 195 * 60000,
+              unlockCount: 42,
+            ),
+          ],
+          hourlyMs: List<int>.generate(24, (i) => i == 10 ? 45 * 60000 : 0),
+          apps: [
+            ScreenTimeAppUsage(
+              packageName: 'com.whatsapp',
+              appName: 'WhatsApp',
+              durationMs: isToday ? 120 * 60000 : 60 * 60000,
+              launchCount: isToday ? 12 : 6,
+              notificationCount: isToday ? 25 : 8,
+              goalMinutes: api.appScreenGoals['com.whatsapp'] ?? 0,
+            ),
+            ScreenTimeAppUsage(
+              packageName: 'com.google.android.youtube',
+              appName: 'YouTube',
+              durationMs: isToday ? 75 * 60000 : 30 * 60000,
+              launchCount: isToday ? 6 : 3,
+              notificationCount: isToday ? 2 : 2,
+              goalMinutes: api.appScreenGoals['com.google.android.youtube'] ?? 0,
+            ),
+          ],
+          sessions: [
+            ScreenTimeSession(
+              packageName: 'com.whatsapp',
+              appName: 'WhatsApp',
+              startAt: sessionStart,
+              endAt: now,
+              durationMs: 45 * 60000,
+            ),
+          ],
+          unlocks: [now - (10 * 60000), now - (40 * 60000)],
+        );
+      },
+    );
+    addTearDown(api.dispose);
+
+    await tester.pumpWidget(NotistarApp(api: api));
+    await tester.pumpAndSettle();
+
+    // Ungranted state shows setup card & Android Restricted Setting helper
+    await tester.tap(find.text('Screen Time'));
+    await tester.pumpAndSettle();
+    expect(find.text('Enable Usage Access'), findsOneWidget);
+    expect(find.text('Open App Info'), findsOneWidget);
+    expect(find.text('Copy ADB Fix'), findsOneWidget);
+    await tester.tap(find.text('Enable Usage Access'));
+    await tester.pumpAndSettle();
+    expect(api.openUsageAccessSettingsCalls, 1);
+
+    // Simulate user granting Usage Access and refreshing
+    granted = true;
+    await tester.tap(find.text('Feed'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Screen Time'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('3h 15m'), findsOneWidget);
+    expect(find.text('42'), findsOneWidget);
+    expect(find.text('18'), findsOneWidget);
+
+    // Bring metrics row cleanly above BottomNavigationBar on 800x600 viewport
+    await tester.drag(find.byType(ListView).first, const Offset(0, -180));
+    await tester.pumpAndSettle();
+
+    // Tap Unlocks card -> shows timestamped Unlock Log
+    await tester.tap(find.text('Unlocks'));
+    await tester.pumpAndSettle();
+    expect(find.text('Unlock Log • Today'), findsOneWidget);
+    expect(find.text('2 unlocks recorded'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+
+    // Tap App Opens card -> shows timestamped App Opens Timeline
+    await tester.tap(find.text('18'));
+    await tester.pumpAndSettle();
+    expect(find.text('App Opens Timeline • Today'), findsOneWidget);
+    expect(find.text('45m'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+
+    // Tap Alerts card -> shows Day Alerts Log with notifications captured that day
+    await tester.tap(find.text('27'));
+    await tester.pumpAndSettle();
+    expect(find.text('Alerts Log • Today'), findsOneWidget);
+    expect(find.text('Ananya'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+
+    // Set a 3h Daily Goal -> shows "+15m over goal"
+    await tester.scrollUntilVisible(find.text('Goal'), -200);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Goal'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('3h / day'));
+    await tester.pumpAndSettle();
+    expect(find.text('+15m over goal'), findsOneWidget);
+
+    // Scroll to Focus Insights & App Usage, verify longest session & alert correlation
+    await tester.scrollUntilVisible(
+      find.text('Longest single session: WhatsApp (45m)'),
+      200,
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Longest single session: WhatsApp (45m)'), findsOneWidget);
+    await tester.scrollUntilVisible(find.text('2h'), 200);
+    await tester.pumpAndSettle();
+    expect(find.text('WhatsApp'), findsWidgets);
+    expect(find.text('2h'), findsOneWidget);
+
+    // Set an app budget (1h) for WhatsApp -> badge shows "Over 1h"
+    await tester.tap(find.text('WhatsApp').last);
+    await tester.pumpAndSettle();
+    expect(find.text('When Used (1)'), findsOneWidget);
+    await tester.tap(find.text('1h'));
+    await tester.pumpAndSettle();
+    await tester.scrollUntilVisible(find.text('Over 1h'), 200);
+    await tester.pumpAndSettle();
+    expect(find.text('Over 1h'), findsOneWidget);
+
+    // Selecting previous day bar updates totals
+    await tester.scrollUntilVisible(find.text('Yest'), -200);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Yest'));
+    await tester.pumpAndSettle();
+    expect(find.text('1h 30m'), findsOneWidget);
+    expect(find.text('19'), findsOneWidget);
+
+    // Tapping WhatsApp shows App Guard strict-lock toggle & jumps cleanly to Feed
+    await tester.scrollUntilVisible(find.text('WhatsApp').last, 200);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('WhatsApp').last);
+    await tester.pumpAndSettle();
+    expect(find.text('Strict lock (hide 5m snooze)'), findsOneWidget);
+    await tester.scrollUntilVisible(
+      find.text('View WhatsApp notifications'),
+      150,
+      scrollable: find
+          .descendant(
+            of: find.byType(BottomSheet),
+            matching: find.byType(Scrollable),
+          )
+          .first,
+    );
+    await tester.tap(find.text('View WhatsApp notifications'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Ananya'), findsOneWidget);
+    expect(find.text('New upload'), findsNothing);
   });
 }

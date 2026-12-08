@@ -66,6 +66,32 @@ class NotificationDatabaseHelper private constructor(context: Context) :
             )
             """.trimIndent()
         )
+        createScreenTimeTables(db)
+    }
+
+    private fun createScreenTimeTables(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS $TABLE_SCREEN_SESSIONS (
+                $COL_ID INTEGER PRIMARY KEY AUTOINCREMENT,
+                $COL_PACKAGE_NAME TEXT NOT NULL,
+                $COL_APP_NAME TEXT NOT NULL,
+                $COL_START_AT INTEGER NOT NULL,
+                $COL_END_AT INTEGER NOT NULL,
+                $COL_DURATION_MS INTEGER NOT NULL,
+                UNIQUE($COL_PACKAGE_NAME, $COL_START_AT)
+            )
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_session_range ON $TABLE_SCREEN_SESSIONS($COL_START_AT, $COL_END_AT)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_session_pkg ON $TABLE_SCREEN_SESSIONS($COL_PACKAGE_NAME, $COL_START_AT DESC)")
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS $TABLE_SCREEN_UNLOCKS (
+                $COL_UNLOCKED_AT INTEGER PRIMARY KEY
+            )
+            """.trimIndent()
+        )
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -97,6 +123,9 @@ class NotificationDatabaseHelper private constructor(context: Context) :
         }
         if (oldVersion < 5) {
             db.delete(TABLE_NOTIFICATIONS, "$COL_IS_GROUP_SUMMARY = 1", null)
+        }
+        if (oldVersion < 6) {
+            createScreenTimeTables(db)
         }
     }
 
@@ -510,18 +539,104 @@ class NotificationDatabaseHelper private constructor(context: Context) :
         )
     }
 
-    fun queryNotifications(
-        limit: Int,
-        offset: Int,
+    private data class SearchToken(
+        val value: String,
+        val negated: Boolean,
+        val scope: String?,
+    )
+
+    private fun escapeLike(value: String): String {
+        return value
+            .replace("\\", "\\\\")
+            .replace("%", "\\%")
+            .replace("_", "\\_")
+    }
+
+    private fun parseSearchTokens(rawQuery: String): List<SearchToken> {
+        val tokens = mutableListOf<SearchToken>()
+        val input = rawQuery.trim()
+        var i = 0
+        while (i < input.length) {
+            while (i < input.length && input[i].isWhitespace()) i++
+            if (i >= input.length) break
+
+            var negated = false
+            if (input[i] == '-' && i + 1 < input.length && !input[i + 1].isWhitespace()) {
+                negated = true
+                i++
+            }
+
+            var scope: String? = null
+            // Check for field prefix like app:, from:, title:, body:, msg:, pkg:, deleted:
+            val rest = input.substring(i)
+            val prefixMatch = Regex("^(app|pkg|from|title|body|msg|deleted):").find(rest.lowercase())
+            if (prefixMatch != null) {
+                val rawScope = prefixMatch.groupValues[1]
+                scope = when (rawScope) {
+                    "app", "pkg" -> "app"
+                    "from", "title" -> "title"
+                    "body", "msg" -> "body"
+                    "deleted" -> "deleted"
+                    else -> null
+                }
+                i += prefixMatch.value.length
+            }
+
+            if (i >= input.length) break
+            val termBuilder = StringBuilder()
+            if (input[i] == '"') {
+                i++
+                while (i < input.length && input[i] != '"') {
+                    termBuilder.append(input[i])
+                    i++
+                }
+                if (i < input.length && input[i] == '"') i++
+            } else {
+                while (i < input.length && !input[i].isWhitespace()) {
+                    termBuilder.append(input[i])
+                    i++
+                }
+            }
+            val term = termBuilder.toString().trim()
+            if (term.isNotEmpty()) {
+                tokens.add(SearchToken(value = term, negated = negated, scope = scope))
+            }
+        }
+        return tokens
+    }
+
+    private fun columnsForScope(scope: String?): List<String> {
+        return when (scope) {
+            "title" -> listOf(COL_TITLE, COL_CONVERSATION_TITLE, COL_SUB_TEXT)
+            "body" -> listOf(COL_TEXT, COL_BIG_TEXT, COL_SUMMARY_TEXT, COL_DELETED_ORIGINAL_TEXT)
+            "app" -> listOf(COL_APP_NAME, COL_PACKAGE_NAME)
+            "deleted" -> listOf(COL_DELETED_ORIGINAL_TEXT, COL_TEXT, COL_BIG_TEXT)
+            else -> listOf(
+                COL_TITLE,
+                COL_TEXT,
+                COL_BIG_TEXT,
+                COL_CONVERSATION_TITLE,
+                COL_SUB_TEXT,
+                COL_SUMMARY_TEXT,
+                COL_APP_NAME,
+                COL_PACKAGE_NAME,
+                COL_DELETED_ORIGINAL_TEXT,
+            )
+        }
+    }
+
+    private fun buildNotificationsWhere(
         search: String?,
+        searchField: String?,
         packageName: String?,
+        packageNames: List<String>?,
         filterMode: String?,
         starredOnly: Boolean,
         excludedPackages: Set<String>,
         includeMuted: Boolean,
         fromMs: Long?,
         toMs: Long?,
-    ): List<Map<String, Any?>> {
+    ): Pair<String, MutableList<String>> {
         val whereClauses = mutableListOf<String>()
         val args = mutableListOf<String>()
 
@@ -531,26 +646,46 @@ class NotificationDatabaseHelper private constructor(context: Context) :
             args.addAll(excludedPackages)
         }
         if (!search.isNullOrBlank()) {
-            val like = "%${search.trim()}%"
-            whereClauses.add(
-                "($COL_TITLE LIKE ? OR $COL_TEXT LIKE ? OR $COL_BIG_TEXT LIKE ? OR $COL_APP_NAME LIKE ? OR $COL_PACKAGE_NAME LIKE ? OR $COL_CONVERSATION_TITLE LIKE ?)"
-            )
-            repeat(6) { args.add(like) }
+            val defaultScope = searchField?.takeIf { it != "all" }
+            val tokens = parseSearchTokens(search)
+            for (token in tokens) {
+                val cols = columnsForScope(token.scope ?: defaultScope)
+                val like = "%${escapeLike(token.value)}%"
+                val orExpr = cols.joinToString(" OR ") {
+                    "COALESCE($it, '') LIKE ? ESCAPE '\\'"
+                }
+                if (token.negated) {
+                    whereClauses.add("NOT ($orExpr)")
+                } else {
+                    whereClauses.add("($orExpr)")
+                }
+                repeat(cols.size) { args.add(like) }
+            }
         }
+        val targetPackages = linkedSetOf<String>()
         if (!packageName.isNullOrBlank()) {
+            targetPackages.add(packageName)
+        }
+        if (packageNames != null) {
+            packageNames.filter { it.isNotBlank() }.forEach { targetPackages.add(it) }
+        }
+        if (targetPackages.size == 1) {
             whereClauses.add("$COL_PACKAGE_NAME = ?")
-            args.add(packageName)
-        } else {
-            when (filterMode) {
-                "system_ui" -> {
-                    whereClauses.add("$COL_PACKAGE_NAME IN ('com.android.systemui', 'android')")
-                }
-                "calls" -> {
-                    whereClauses.add(callMatchSql())
-                }
-                "deleted" -> {
-                    whereClauses.add("$COL_IS_DELETED_NOTICE = 1")
-                }
+            args.add(targetPackages.first())
+        } else if (targetPackages.size > 1) {
+            val placeholders = targetPackages.joinToString(",") { "?" }
+            whereClauses.add("$COL_PACKAGE_NAME IN ($placeholders)")
+            args.addAll(targetPackages)
+        }
+        when (filterMode) {
+            "system_ui" -> {
+                whereClauses.add("$COL_PACKAGE_NAME IN ('com.android.systemui', 'android')")
+            }
+            "calls" -> {
+                whereClauses.add(callMatchSql())
+            }
+            "deleted" -> {
+                whereClauses.add("$COL_IS_DELETED_NOTICE = 1")
             }
         }
         if (starredOnly) {
@@ -566,6 +701,71 @@ class NotificationDatabaseHelper private constructor(context: Context) :
         }
 
         val whereSql = if (whereClauses.isEmpty()) "" else "WHERE ${whereClauses.joinToString(" AND ")}"
+        return whereSql to args
+    }
+
+    fun countNotifications(
+        search: String? = null,
+        searchField: String? = null,
+        packageName: String? = null,
+        packageNames: List<String>? = null,
+        filterMode: String? = null,
+        starredOnly: Boolean = false,
+        excludedPackages: Set<String> = emptySet(),
+        includeMuted: Boolean = false,
+        fromMs: Long? = null,
+        toMs: Long? = null,
+    ): Long {
+        val (whereSql, args) = buildNotificationsWhere(
+            search = search,
+            searchField = searchField,
+            packageName = packageName,
+            packageNames = packageNames,
+            filterMode = filterMode,
+            starredOnly = starredOnly,
+            excludedPackages = excludedPackages,
+            includeMuted = includeMuted,
+            fromMs = fromMs,
+            toMs = toMs,
+        )
+        val sql = "SELECT COUNT(*) FROM $TABLE_NOTIFICATIONS $whereSql"
+        readableDatabase.rawQuery(sql, args.toTypedArray()).use { cursor ->
+            return if (cursor.moveToFirst()) cursor.getLong(0) else 0L
+        }
+    }
+
+    fun queryNotifications(
+        limit: Int,
+        offset: Int,
+        search: String?,
+        searchField: String? = null,
+        packageName: String?,
+        packageNames: List<String>? = null,
+        filterMode: String?,
+        starredOnly: Boolean,
+        excludedPackages: Set<String>,
+        includeMuted: Boolean,
+        fromMs: Long?,
+        toMs: Long?,
+        sortOrder: String? = null,
+    ): List<Map<String, Any?>> {
+        val (whereSql, args) = buildNotificationsWhere(
+            search = search,
+            searchField = searchField,
+            packageName = packageName,
+            packageNames = packageNames,
+            filterMode = filterMode,
+            starredOnly = starredOnly,
+            excludedPackages = excludedPackages,
+            includeMuted = includeMuted,
+            fromMs = fromMs,
+            toMs = toMs,
+        )
+        val orderSql = if (sortOrder == "oldest") {
+            "ORDER BY $COL_CAPTURED_AT ASC, $COL_ID ASC"
+        } else {
+            "ORDER BY $COL_CAPTURED_AT DESC, $COL_ID DESC"
+        }
         val sql = """
             SELECT $COL_ID, $COL_NOTIFICATION_KEY, $COL_PACKAGE_NAME, $COL_APP_NAME,
                    $COL_TITLE, $COL_TEXT, $COL_BIG_TEXT, $COL_SUB_TEXT, $COL_SUMMARY_TEXT,
@@ -575,7 +775,7 @@ class NotificationDatabaseHelper private constructor(context: Context) :
                    $COL_IS_DELETED_NOTICE, $COL_DELETED_ORIGINAL_TEXT
             FROM $TABLE_NOTIFICATIONS
             $whereSql
-            ORDER BY $COL_CAPTURED_AT DESC, $COL_ID DESC
+            $orderSql
             LIMIT ? OFFSET ?
         """.trimIndent()
         args.add(limit.coerceIn(1, 500).toString())
@@ -700,6 +900,160 @@ class NotificationDatabaseHelper private constructor(context: Context) :
             }
         }
         return results
+    }
+
+    fun getNotificationCountsByPackage(
+        fromMs: Long,
+        toMs: Long,
+        excludedPackages: Set<String> = emptySet(),
+    ): Map<String, Int> {
+        val clauses = mutableListOf(
+            "$COL_CAPTURED_AT >= ?",
+            "$COL_CAPTURED_AT <= ?"
+        )
+        val args = mutableListOf(fromMs.toString(), toMs.toString())
+        if (excludedPackages.isNotEmpty()) {
+            val placeholders = excludedPackages.joinToString(",") { "?" }
+            clauses.add("$COL_PACKAGE_NAME NOT IN ($placeholders)")
+            args.addAll(excludedPackages)
+        }
+        val sql = """
+            SELECT $COL_PACKAGE_NAME, COUNT(*)
+            FROM $TABLE_NOTIFICATIONS
+            WHERE ${clauses.joinToString(" AND ")}
+            GROUP BY $COL_PACKAGE_NAME
+        """.trimIndent()
+        val counts = HashMap<String, Int>()
+        readableDatabase.rawQuery(sql, args.toTypedArray()).use { cursor ->
+            while (cursor.moveToNext()) {
+                val pkg = cursor.getString(0) ?: continue
+                counts[pkg] = cursor.getInt(1)
+            }
+        }
+        return counts
+    }
+
+    data class ScreenSessionRecord(
+        val packageName: String,
+        val appName: String,
+        val startAt: Long,
+        val endAt: Long,
+        val durationMs: Long,
+    )
+
+    @Synchronized
+    fun saveScreenTimeSnapshot(
+        sessions: List<ScreenSessionRecord>,
+        unlocks: List<Long>,
+    ) {
+        if (sessions.isEmpty() && unlocks.isEmpty()) return
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            for (s in sessions) {
+                if (s.durationMs < 1000L || s.endAt <= s.startAt) continue
+                val values = ContentValues().apply {
+                    put(COL_PACKAGE_NAME, s.packageName)
+                    put(COL_APP_NAME, s.appName)
+                    put(COL_START_AT, s.startAt)
+                    put(COL_END_AT, s.endAt)
+                    put(COL_DURATION_MS, s.durationMs)
+                }
+                db.insertWithOnConflict(
+                    TABLE_SCREEN_SESSIONS,
+                    null,
+                    values,
+                    SQLiteDatabase.CONFLICT_REPLACE
+                )
+            }
+            for (ts in unlocks) {
+                val values = ContentValues().apply {
+                    put(COL_UNLOCKED_AT, ts)
+                }
+                db.insertWithOnConflict(
+                    TABLE_SCREEN_UNLOCKS,
+                    null,
+                    values,
+                    SQLiteDatabase.CONFLICT_IGNORE
+                )
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun queryScreenSessions(
+        fromMs: Long,
+        toMs: Long,
+        packageName: String? = null,
+    ): List<ScreenSessionRecord> {
+        val clauses = mutableListOf(
+            "$COL_END_AT > ?",
+            "$COL_START_AT < ?"
+        )
+        val args = mutableListOf(fromMs.toString(), toMs.toString())
+        if (!packageName.isNullOrBlank()) {
+            clauses.add("$COL_PACKAGE_NAME = ?")
+            args.add(packageName)
+        }
+        val sql = """
+            SELECT $COL_PACKAGE_NAME, $COL_APP_NAME, $COL_START_AT, $COL_END_AT
+            FROM $TABLE_SCREEN_SESSIONS
+            WHERE ${clauses.joinToString(" AND ")}
+            ORDER BY $COL_START_AT DESC
+        """.trimIndent()
+        val list = ArrayList<ScreenSessionRecord>()
+        readableDatabase.rawQuery(sql, args.toTypedArray()).use { cursor ->
+            while (cursor.moveToNext()) {
+                val rawStart = cursor.getLong(2)
+                val rawEnd = cursor.getLong(3)
+                val startAt = maxOf(rawStart, fromMs)
+                val endAt = minOf(rawEnd, toMs)
+                val dur = endAt - startAt
+                if (dur >= 1000L) {
+                    list.add(
+                        ScreenSessionRecord(
+                            packageName = cursor.getString(0),
+                            appName = cursor.getString(1),
+                            startAt = startAt,
+                            endAt = endAt,
+                            durationMs = dur,
+                        )
+                    )
+                }
+            }
+        }
+        return list
+    }
+
+    fun queryScreenUnlocks(fromMs: Long, toMs: Long): List<Long> {
+        val list = ArrayList<Long>()
+        readableDatabase.rawQuery(
+            """
+            SELECT $COL_UNLOCKED_AT FROM $TABLE_SCREEN_UNLOCKS
+            WHERE $COL_UNLOCKED_AT >= ? AND $COL_UNLOCKED_AT <= ?
+            ORDER BY $COL_UNLOCKED_AT DESC
+            """.trimIndent(),
+            arrayOf(fromMs.toString(), toMs.toString())
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                list.add(cursor.getLong(0))
+            }
+        }
+        return list
+    }
+
+    fun getEarliestScreenActivityAt(): Long? {
+        readableDatabase.rawQuery(
+            "SELECT MIN($COL_START_AT) FROM $TABLE_SCREEN_SESSIONS",
+            null
+        ).use { cursor ->
+            if (cursor.moveToFirst() && !cursor.isNull(0)) {
+                return cursor.getLong(0)
+            }
+        }
+        return null
     }
 
     fun getStats(excludedPackages: Set<String> = emptySet()): Map<String, Any?> {
@@ -1103,9 +1457,15 @@ class NotificationDatabaseHelper private constructor(context: Context) :
 
     companion object {
         private const val DATABASE_NAME = "notistar.db"
-        private const val DATABASE_VERSION = 5
+        private const val DATABASE_VERSION = 6
         private const val TABLE_NOTIFICATIONS = "notifications"
         private const val TABLE_DELETED_CALL_KEYS = "deleted_call_keys"
+        private const val TABLE_SCREEN_SESSIONS = "screen_sessions"
+        private const val TABLE_SCREEN_UNLOCKS = "screen_unlocks"
+        private const val COL_START_AT = "start_at"
+        private const val COL_END_AT = "end_at"
+        private const val COL_DURATION_MS = "duration_ms"
+        private const val COL_UNLOCKED_AT = "unlocked_at"
 
         private const val COL_ID = "id"
         private const val COL_NOTIFICATION_KEY = "notification_key"

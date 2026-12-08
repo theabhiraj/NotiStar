@@ -70,6 +70,9 @@ class MainActivity : FlutterActivity() {
                 CallLogSyncHelper.syncRecentCalls(this, limit = 100)
             }
         }
+        safeExecute {
+            ScreenTimeHelper.syncRecentUsageEventsToDb(this)
+        }
     }
 
     override fun onRequestPermissionsResult(
@@ -258,7 +261,40 @@ class MainActivity : FlutterActivity() {
                 val limit = (call.argument<Number>("limit")?.toInt()) ?: 100
                 val offset = (call.argument<Number>("offset")?.toInt()) ?: 0
                 val search = call.argument<String>("search")
+                val searchField = call.argument<String>("searchField")
                 val pkg = call.argument<String>("packageName")
+                val pkgList = call.argument<List<*>>("packageNames")?.mapNotNull { it?.toString() }
+                val filterMode = call.argument<String>("filterMode")
+                val starredOnly = call.argument<Boolean>("starredOnly") ?: false
+                val includeMuted = call.argument<Boolean>("includeMuted") ?: false
+                val fromMs = call.argument<Number>("fromMs")?.toLong()
+                val toMs = call.argument<Number>("toMs")?.toLong()
+                val sortOrder = call.argument<String>("sortOrder")
+                val excluded = NotistarPrefs.getIgnoredPackages(this)
+
+                runAsync(result) {
+                    NotificationDatabaseHelper.getInstance(this).queryNotifications(
+                        limit = limit,
+                        offset = offset,
+                        search = search,
+                        searchField = searchField,
+                        packageName = pkg,
+                        packageNames = pkgList,
+                        filterMode = filterMode,
+                        starredOnly = starredOnly,
+                        excludedPackages = excluded,
+                        includeMuted = includeMuted,
+                        fromMs = fromMs,
+                        toMs = toMs,
+                        sortOrder = sortOrder,
+                    )
+                }
+            }
+            "countNotifications" -> {
+                val search = call.argument<String>("search")
+                val searchField = call.argument<String>("searchField")
+                val pkg = call.argument<String>("packageName")
+                val pkgList = call.argument<List<*>>("packageNames")?.mapNotNull { it?.toString() }
                 val filterMode = call.argument<String>("filterMode")
                 val starredOnly = call.argument<Boolean>("starredOnly") ?: false
                 val includeMuted = call.argument<Boolean>("includeMuted") ?: false
@@ -267,11 +303,11 @@ class MainActivity : FlutterActivity() {
                 val excluded = NotistarPrefs.getIgnoredPackages(this)
 
                 runAsync(result) {
-                    NotificationDatabaseHelper.getInstance(this).queryNotifications(
-                        limit = limit,
-                        offset = offset,
+                    NotificationDatabaseHelper.getInstance(this).countNotifications(
                         search = search,
+                        searchField = searchField,
                         packageName = pkg,
+                        packageNames = pkgList,
                         filterMode = filterMode,
                         starredOnly = starredOnly,
                         excludedPackages = excluded,
@@ -390,6 +426,48 @@ class MainActivity : FlutterActivity() {
                 runAsync(result) {
                     loadAppIconBytes(pkg)
                 }
+            }
+            "moveTaskToBack" -> {
+                moveTaskToBack(true)
+                result.success(null)
+            }
+            "openUsageAccessSettings" -> {
+                val started = startActivitySafely(ScreenTimeHelper.openUsageAccessSettingsIntent(this))
+                result.success(started)
+            }
+            "openAccessibilitySettings" -> {
+                val started = startActivitySafely(
+                    Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                )
+                result.success(started)
+            }
+            "getScreenTimeReport" -> {
+                val dayOffset = (call.argument<Number>("dayOffset")?.toInt()) ?: 0
+                val dayStartMs = call.argument<Number>("dayStartMs")?.toLong()
+                runAsync(result) {
+                    ScreenTimeHelper.getScreenTimeReport(
+                        this,
+                        dayOffset = dayOffset,
+                        requestedDayStartMs = dayStartMs,
+                    )
+                }
+            }
+            "setScreenTimeGoal" -> {
+                val pkg = call.argument<String>("packageName")
+                val goalMinutes = (call.argument<Number>("goalMinutes")?.toInt()) ?: 0
+                if (pkg.isNullOrBlank()) {
+                    NotistarPrefs.setDailyScreenGoalMinutes(this, goalMinutes)
+                } else {
+                    NotistarPrefs.setAppScreenGoalMinutes(this, pkg, goalMinutes)
+                }
+                result.success(true)
+            }
+            "setStrictLimitMode" -> {
+                val strict = call.argument<Boolean>("strict") ?: false
+                NotistarPrefs.setStrictLimitMode(this, strict)
+                result.success(true)
             }
             "exportJson" -> {
                 if (pendingExportResult != null) {

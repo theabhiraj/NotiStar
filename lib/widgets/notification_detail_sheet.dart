@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../models/notification_models.dart';
 import '../services/notistar_bridge.dart';
@@ -25,16 +26,43 @@ class NotificationDetailSheet extends StatelessWidget {
   final VoidCallback onToggleIgnoreApp;
   final VoidCallback? onViewPersonCallHistory;
 
+  Future<void> _copyMessage(BuildContext context, String text) async {
+    await Clipboard.setData(ClipboardData(text: text));
+    if (!context.mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('Copied to clipboard')),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
     final body = record.displayBody;
+    final pillFill = cs.surfaceContainerHighest;
+    final messageFill = isDark
+        ? (record.isDeletedNotice
+            ? const Color(0xFF2B161A)
+            : const Color(0xFF15271E))
+        : (record.isDeletedNotice
+            ? const Color(0xFFFFF3F2)
+            : const Color(0xFFE7F5EC));
+
+    final hasRecoveredDelete = record.isDeletedNotice &&
+        record.deletedOriginalText != null &&
+        record.deletedOriginalText!.trim().isNotEmpty;
+
+    final copyPayload = [
+      record.displayTitle,
+      if (hasRecoveredDelete) record.deletedOriginalText!.trim(),
+      if (body.isNotEmpty) body,
+    ].join('\n');
 
     return SafeArea(
       child: DraggableScrollableSheet(
-        initialChildSize: 0.62,
-        minChildSize: 0.4,
+        initialChildSize: 0.64,
+        minChildSize: 0.42,
         maxChildSize: 0.92,
         expand: false,
         builder: (context, scrollController) {
@@ -52,7 +80,7 @@ class NotificationDetailSheet extends StatelessWidget {
               Expanded(
                 child: ListView(
                   controller: scrollController,
-                  padding: const EdgeInsets.fromLTRB(20, 16, 20, 28),
+                  padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
                   children: [
                     Row(
                       children: [
@@ -60,7 +88,7 @@ class NotificationDetailSheet extends StatelessWidget {
                           api: api,
                           packageName: record.packageName,
                           appName: record.appName,
-                          size: 46,
+                          size: 42,
                         ),
                         const SizedBox(width: 12),
                         Expanded(
@@ -84,73 +112,116 @@ class NotificationDetailSheet extends StatelessWidget {
                             ],
                           ),
                         ),
-                        IconButton(
+                        _CircleActionButton(
                           tooltip: 'All from app',
-                          visualDensity: VisualDensity.compact,
+                          fill: pillFill,
+                          icon: Icon(
+                            Icons.filter_list_rounded,
+                            size: 19,
+                            color: cs.onSurface,
+                          ),
                           onPressed: () {
                             Navigator.of(context).pop();
                             onFilterByApp();
                           },
-                          icon: Icon(
-                            Icons.filter_list_rounded,
-                            color: cs.onSurfaceVariant,
-                          ),
                         ),
-                        IconButton(
-                          tooltip: isPackageIgnored ? 'Unmute app' : 'Mute app',
-                          visualDensity: VisualDensity.compact,
-                          onPressed: () {
-                            Navigator.of(context).pop();
-                            onToggleIgnoreApp();
-                          },
+                        const SizedBox(width: 6),
+                        _CircleActionButton(
+                          tooltip:
+                              isPackageIgnored ? 'Unmute app' : 'Mute app',
+                          fill: pillFill,
                           icon: Icon(
                             isPackageIgnored
                                 ? Icons.notifications_active_rounded
                                 : Icons.notifications_off_outlined,
+                            size: 19,
                             color: isPackageIgnored
                                 ? cs.primary
-                                : cs.onSurfaceVariant,
+                                : cs.onSurface,
                           ),
-                        ),
-                        IconButton(
-                          tooltip: record.isStarred ? 'Unstar' : 'Star',
-                          visualDensity: VisualDensity.compact,
                           onPressed: () {
                             Navigator.of(context).pop();
-                            onToggleStar();
+                            onToggleIgnoreApp();
                           },
+                        ),
+                        const SizedBox(width: 6),
+                        _CircleActionButton(
+                          tooltip: record.isStarred ? 'Unstar' : 'Star',
+                          fill: pillFill,
                           icon: Icon(
                             record.isStarred
                                 ? Icons.star_rounded
                                 : Icons.star_outline_rounded,
+                            size: 20,
                             color: record.isStarred
                                 ? Colors.amber.shade600
-                                : cs.onSurfaceVariant,
-                            size: 26,
+                                : cs.onSurface,
                           ),
+                          onPressed: () {
+                            Navigator.of(context).pop();
+                            onToggleStar();
+                          },
                         ),
                       ],
                     ),
-                    const SizedBox(height: 18),
-                    SelectableText(
-                      record.displayTitle,
-                      style: theme.textTheme.titleLarge?.copyWith(
-                        fontWeight: FontWeight.w700,
-                        letterSpacing: -0.2,
+                    const SizedBox(height: 16),
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.fromLTRB(16, 14, 8, 14),
+                      decoration: BoxDecoration(
+                        color: messageFill,
+                        borderRadius: BorderRadius.circular(16),
+                      ),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                SelectableText(
+                                  record.displayTitle,
+                                  style: theme.textTheme.titleMedium?.copyWith(
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                                if (body.isNotEmpty) ...[
+                                  const SizedBox(height: 4),
+                                  SelectableText(
+                                    body,
+                                    style: theme.textTheme.bodyMedium?.copyWith(
+                                      height: 1.4,
+                                      color: cs.onSurface,
+                                    ),
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
+                          IconButton(
+                            tooltip: 'Copy message',
+                            icon: Icon(
+                              Icons.copy_rounded,
+                              size: 18,
+                              color: cs.onSurfaceVariant,
+                            ),
+                            onPressed: () => _copyMessage(context, copyPayload),
+                          ),
+                        ],
                       ),
                     ),
-                    if (record.isDeletedNotice &&
-                        record.deletedOriginalText != null &&
-                        record.deletedOriginalText!.trim().isNotEmpty) ...[
+                    if (hasRecoveredDelete) ...[
                       const SizedBox(height: 12),
                       Container(
                         width: double.infinity,
-                        padding: const EdgeInsets.all(16),
+                        padding: const EdgeInsets.all(14),
                         decoration: BoxDecoration(
-                          color: Colors.redAccent.withValues(alpha: 0.10),
+                          color: isDark
+                              ? const Color(0xFF2B161A)
+                              : const Color(0xFFFFF3F2),
                           borderRadius: BorderRadius.circular(16),
                           border: Border.all(
-                            color: Colors.redAccent.withValues(alpha: 0.4),
+                            color: Colors.redAccent.withValues(alpha: 0.35),
                           ),
                         ),
                         child: Column(
@@ -173,33 +244,15 @@ class NotificationDetailSheet extends StatelessWidget {
                                 ),
                               ],
                             ),
-                            const SizedBox(height: 8),
+                            const SizedBox(height: 6),
                             SelectableText(
                               record.deletedOriginalText!.trim(),
                               style: theme.textTheme.bodyLarge?.copyWith(
-                                height: 1.5,
+                                height: 1.45,
                                 fontWeight: FontWeight.w500,
                               ),
                             ),
                           ],
-                        ),
-                      ),
-                    ],
-                    if (body.isNotEmpty) ...[
-                      const SizedBox(height: 12),
-                      Container(
-                        width: double.infinity,
-                        padding: const EdgeInsets.all(16),
-                        decoration: BoxDecoration(
-                          color: cs.surfaceContainerHighest.withValues(alpha: 0.45),
-                          borderRadius: BorderRadius.circular(16),
-                          border: Border.all(
-                            color: cs.outlineVariant.withValues(alpha: 0.4),
-                          ),
-                        ),
-                        child: SelectableText(
-                          body,
-                          style: theme.textTheme.bodyLarge?.copyWith(height: 1.5),
                         ),
                       ),
                     ],
@@ -214,55 +267,102 @@ class NotificationDetailSheet extends StatelessWidget {
                         ),
                       ),
                     ],
-                    if (onViewPersonCallHistory != null) ...[
-                      const SizedBox(height: 16),
-                      FilledButton.icon(
-                        onPressed: () {
-                          Navigator.of(context).pop();
-                          onViewPersonCallHistory!();
-                        },
-                        icon: const Icon(Icons.history_rounded, size: 18),
-                        label: Text('Call history • ${record.displayTitle}'),
-                      ),
-                    ],
-                    const SizedBox(height: 20),
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 14,
-                        vertical: 10,
-                      ),
-                      decoration: BoxDecoration(
-                        color: cs.surfaceContainerLow,
-                        borderRadius: BorderRadius.circular(14),
-                        border: Border.all(
-                          color: cs.outlineVariant.withValues(alpha: 0.35),
-                        ),
-                      ),
+                    const SizedBox(height: 16),
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 4),
                       child: Column(
                         children: [
                           _MetaRow(
+                            icon: Icons.calendar_today_outlined,
                             label: 'Captured',
                             value: formatFullDateTime(record.capturedAt),
                           ),
                           _MetaRow(
+                            icon: Icons.schedule_rounded,
                             label: 'Posted',
                             value: formatFullDateTime(record.postedAt),
                           ),
                           if (record.removedAt != null)
                             _MetaRow(
-                              label: record.isAnsweredCall ? 'Ended' : 'Dismissed',
+                              icon: Icons.check_circle_outline_rounded,
+                              label: record.isAnsweredCall
+                                  ? 'Ended'
+                                  : 'Dismissed',
                               value: formatFullDateTime(record.removedAt!),
                             ),
                           if (record.callDurationMs != null)
                             _MetaRow(
+                              icon: Icons.call_outlined,
                               label: 'Duration',
                               value: formatDurationMs(record.callDurationMs!),
                             ),
                           if (record.channelId != null)
-                            _MetaRow(label: 'Channel', value: record.channelId!),
+                            _MetaRow(
+                              icon: Icons.chat_bubble_outline_rounded,
+                              label: 'Channel',
+                              value: record.channelId!,
+                            ),
                           if (record.category != null)
-                            _MetaRow(label: 'Category', value: record.category!),
+                            _MetaRow(
+                              icon: Icons.label_outline_rounded,
+                              label: 'Category',
+                              value: record.category!,
+                            ),
                         ],
+                      ),
+                    ),
+                    if (onViewPersonCallHistory != null) ...[
+                      const SizedBox(height: 16),
+                      Container(
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(18),
+                          border: Border.all(
+                            color: cs.outlineVariant.withValues(alpha: 0.45),
+                          ),
+                        ),
+                        child: ListTile(
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(18),
+                          ),
+                          leading: Icon(Icons.call_rounded, color: cs.primary),
+                          title: Text(
+                            'Call history • ${record.displayTitle}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontWeight: FontWeight.w700),
+                          ),
+                          trailing: Icon(
+                            Icons.chevron_right_rounded,
+                            color: cs.onSurfaceVariant,
+                          ),
+                          onTap: () {
+                            Navigator.of(context).pop();
+                            onViewPersonCallHistory!();
+                          },
+                        ),
+                      ),
+                    ],
+                    const SizedBox(height: 10),
+                    SizedBox(
+                      width: double.infinity,
+                      child: FilledButton.tonalIcon(
+                        style: FilledButton.styleFrom(
+                          backgroundColor: pillFill,
+                          foregroundColor: cs.onSurface,
+                          padding: const EdgeInsets.symmetric(vertical: 14),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(20),
+                          ),
+                        ),
+                        onPressed: () {
+                          Navigator.of(context).pop();
+                          onFilterByApp();
+                        },
+                        icon: const Icon(Icons.filter_list_rounded, size: 18),
+                        label: const Text(
+                          'All from this app',
+                          style: TextStyle(fontWeight: FontWeight.w700),
+                        ),
                       ),
                     ),
                   ],
@@ -276,35 +376,71 @@ class NotificationDetailSheet extends StatelessWidget {
   }
 }
 
-class _MetaRow extends StatelessWidget {
-  const _MetaRow({required this.label, required this.value});
+class _CircleActionButton extends StatelessWidget {
+  const _CircleActionButton({
+    required this.tooltip,
+    required this.fill,
+    required this.icon,
+    required this.onPressed,
+  });
 
+  final String tooltip;
+  final Color fill;
+  final Widget icon;
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: fill,
+      shape: const CircleBorder(),
+      child: IconButton(
+        tooltip: tooltip,
+        constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+        padding: EdgeInsets.zero,
+        visualDensity: VisualDensity.compact,
+        icon: icon,
+        onPressed: onPressed,
+      ),
+    );
+  }
+}
+
+class _MetaRow extends StatelessWidget {
+  const _MetaRow({
+    required this.icon,
+    required this.label,
+    required this.value,
+  });
+
+  final IconData icon;
   final String label;
   final String value;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final cs = theme.colorScheme;
     return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 5),
+      padding: const EdgeInsets.symmetric(vertical: 7),
       child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          SizedBox(
-            width: 88,
-            child: Text(
-              label,
-              style: theme.textTheme.bodySmall?.copyWith(
-                color: theme.colorScheme.onSurfaceVariant,
-                fontWeight: FontWeight.w600,
-              ),
+          Icon(icon, size: 17, color: cs.onSurfaceVariant),
+          const SizedBox(width: 10),
+          Text(
+            label,
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: cs.onSurfaceVariant,
+              fontWeight: FontWeight.w500,
             ),
           ),
+          const SizedBox(width: 12),
           Expanded(
             child: SelectableText(
               value,
+              textAlign: TextAlign.right,
               style: theme.textTheme.bodySmall?.copyWith(
-                fontWeight: FontWeight.w500,
+                fontWeight: FontWeight.w600,
               ),
             ),
           ),

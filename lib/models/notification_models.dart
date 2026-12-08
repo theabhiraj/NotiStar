@@ -1,3 +1,5 @@
+import 'package:flutter/material.dart' show DateTimeRange;
+
 class NotificationRecord {
   const NotificationRecord({
     required this.id,
@@ -395,6 +397,271 @@ class ImportResult {
       imported: (map['imported'] as num?)?.toInt() ?? 0,
       skipped: (map['skipped'] as num?)?.toInt() ?? 0,
       cancelled: map['cancelled'] == true,
+    );
+  }
+}
+
+class FeedSearchFilters {
+  const FeedSearchFilters({
+    this.query = '',
+    this.filterMode = 'all',
+    this.selectedPackages = const {},
+    this.starredOnly = false,
+    this.timePreset = 'any',
+    this.customRange,
+    this.sortOrder = 'newest',
+  });
+
+  final String query;
+  final String filterMode;
+  final Set<String> selectedPackages;
+  final bool starredOnly;
+  final String timePreset;
+  final DateTimeRange? customRange;
+  final String sortOrder;
+
+  static const empty = FeedSearchFilters();
+
+  int? get fromMs {
+    final now = DateTime.now();
+    switch (timePreset) {
+      case 'today':
+        return DateTime(now.year, now.month, now.day).millisecondsSinceEpoch;
+      case '7d':
+        final d = now.subtract(const Duration(days: 6));
+        return DateTime(d.year, d.month, d.day).millisecondsSinceEpoch;
+      case '30d':
+        final d = now.subtract(const Duration(days: 29));
+        return DateTime(d.year, d.month, d.day).millisecondsSinceEpoch;
+      case 'custom':
+        if (customRange == null) return null;
+        final s = customRange!.start;
+        return DateTime(s.year, s.month, s.day).millisecondsSinceEpoch;
+      default:
+        return null;
+    }
+  }
+
+  int? get toMs {
+    if (timePreset != 'custom' || customRange == null) return null;
+    final e = customRange!.end;
+    return DateTime(e.year, e.month, e.day, 23, 59, 59, 999)
+        .millisecondsSinceEpoch;
+  }
+
+  int get activeFilterCount {
+    var count = 0;
+    if (filterMode != 'all') count++;
+    if (selectedPackages.isNotEmpty) count++;
+    if (starredOnly) count++;
+    if (timePreset != 'any') count++;
+    if (sortOrder != 'newest') count++;
+    return count;
+  }
+
+  bool get hasAnyFilter => query.trim().isNotEmpty || activeFilterCount > 0;
+
+  FeedSearchFilters copyWith({
+    String? query,
+    String? filterMode,
+    Set<String>? selectedPackages,
+    bool? starredOnly,
+    String? timePreset,
+    DateTimeRange? customRange,
+    bool clearCustomRange = false,
+    String? sortOrder,
+  }) {
+    return FeedSearchFilters(
+      query: query ?? this.query,
+      filterMode: filterMode ?? this.filterMode,
+      selectedPackages: selectedPackages ?? this.selectedPackages,
+      starredOnly: starredOnly ?? this.starredOnly,
+      timePreset: timePreset ?? this.timePreset,
+      customRange: clearCustomRange ? null : (customRange ?? this.customRange),
+      sortOrder: sortOrder ?? this.sortOrder,
+    );
+  }
+}
+
+class ScreenTimeDailyTotal {
+  const ScreenTimeDailyTotal({
+    required this.dayOffset,
+    required this.dayStartMs,
+    required this.label,
+    required this.totalMs,
+    required this.unlockCount,
+  });
+
+  final int dayOffset;
+  final int dayStartMs;
+  final String label;
+  final int totalMs;
+  final int unlockCount;
+
+  factory ScreenTimeDailyTotal.fromMap(Map<dynamic, dynamic> map) {
+    return ScreenTimeDailyTotal(
+      dayOffset: (map['dayOffset'] as num?)?.toInt() ?? 0,
+      dayStartMs: (map['dayStartMs'] as num?)?.toInt() ?? 0,
+      label: (map['label'] as String?) ?? '',
+      totalMs: (map['totalMs'] as num?)?.toInt() ?? 0,
+      unlockCount: (map['unlockCount'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+class ScreenTimeAppUsage {
+  const ScreenTimeAppUsage({
+    required this.packageName,
+    required this.appName,
+    required this.durationMs,
+    required this.launchCount,
+    this.notificationCount = 0,
+    this.goalMinutes = 0,
+  });
+
+  final String packageName;
+  final String appName;
+  final int durationMs;
+  final int launchCount;
+  final int notificationCount;
+  final int goalMinutes;
+
+  factory ScreenTimeAppUsage.fromMap(Map<dynamic, dynamic> map) {
+    return ScreenTimeAppUsage(
+      packageName: (map['packageName'] as String?) ?? '',
+      appName: (map['appName'] as String?) ?? '',
+      durationMs: (map['durationMs'] as num?)?.toInt() ?? 0,
+      launchCount: (map['launchCount'] as num?)?.toInt() ?? 0,
+      notificationCount: (map['notificationCount'] as num?)?.toInt() ?? 0,
+      goalMinutes: (map['goalMinutes'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+class ScreenTimeSession {
+  const ScreenTimeSession({
+    required this.packageName,
+    required this.appName,
+    required this.startAt,
+    required this.endAt,
+    required this.durationMs,
+  });
+
+  final String packageName;
+  final String appName;
+  final int startAt;
+  final int endAt;
+  final int durationMs;
+
+  factory ScreenTimeSession.fromMap(Map<dynamic, dynamic> map) {
+    return ScreenTimeSession(
+      packageName: (map['packageName'] as String?) ?? '',
+      appName: (map['appName'] as String?) ?? '',
+      startAt: (map['startAt'] as num?)?.toInt() ?? 0,
+      endAt: (map['endAt'] as num?)?.toInt() ?? 0,
+      durationMs: (map['durationMs'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+class ScreenTimeReport {
+  const ScreenTimeReport({
+    required this.usageAccessGranted,
+    this.appBlockerEnabled = false,
+    this.strictLimitMode = false,
+    required this.dayOffset,
+    required this.dayStartMs,
+    required this.dayEndMs,
+    this.earliestRecordedAt,
+    required this.totalScreenTimeMs,
+    required this.unlockCount,
+    required this.launchCount,
+    required this.notificationCount,
+    this.dailyGoalMinutes = 0,
+    this.longestSessionMs = 0,
+    this.longestSessionPackage,
+    this.longestSessionAppName,
+    required this.dailyTotals,
+    required this.hourlyMs,
+    required this.apps,
+    this.sessions = const [],
+    this.unlocks = const [],
+  });
+
+  final bool usageAccessGranted;
+  final bool appBlockerEnabled;
+  final bool strictLimitMode;
+  final int dayOffset;
+  final int dayStartMs;
+  final int dayEndMs;
+  final int? earliestRecordedAt;
+  final int totalScreenTimeMs;
+  final int unlockCount;
+  final int launchCount;
+  final int notificationCount;
+  final int dailyGoalMinutes;
+  final int longestSessionMs;
+  final String? longestSessionPackage;
+  final String? longestSessionAppName;
+  final List<ScreenTimeDailyTotal> dailyTotals;
+  final List<int> hourlyMs;
+  final List<ScreenTimeAppUsage> apps;
+  final List<ScreenTimeSession> sessions;
+  final List<int> unlocks;
+
+  static const empty = ScreenTimeReport(
+    usageAccessGranted: false,
+    appBlockerEnabled: false,
+    strictLimitMode: false,
+    dayOffset: 0,
+    dayStartMs: 0,
+    dayEndMs: 0,
+    totalScreenTimeMs: 0,
+    unlockCount: 0,
+    launchCount: 0,
+    notificationCount: 0,
+    dailyGoalMinutes: 0,
+    longestSessionMs: 0,
+    dailyTotals: [],
+    hourlyMs: [],
+    apps: [],
+    sessions: [],
+    unlocks: [],
+  );
+
+  factory ScreenTimeReport.fromMap(Map<dynamic, dynamic> map) {
+    final rawDaily = map['dailyTotals'] as List? ?? const [];
+    final rawHourly = map['hourlyMs'] as List? ?? const [];
+    final rawApps = map['apps'] as List? ?? const [];
+    final rawSessions = map['sessions'] as List? ?? const [];
+    final rawUnlocks = map['unlocks'] as List? ?? const [];
+    return ScreenTimeReport(
+      usageAccessGranted: map['usageAccessGranted'] == true,
+      appBlockerEnabled: map['appBlockerEnabled'] == true,
+      strictLimitMode: map['strictLimitMode'] == true,
+      dayOffset: (map['dayOffset'] as num?)?.toInt() ?? 0,
+      dayStartMs: (map['dayStartMs'] as num?)?.toInt() ?? 0,
+      dayEndMs: (map['dayEndMs'] as num?)?.toInt() ?? 0,
+      earliestRecordedAt: (map['earliestRecordedAt'] as num?)?.toInt(),
+      totalScreenTimeMs: (map['totalScreenTimeMs'] as num?)?.toInt() ?? 0,
+      unlockCount: (map['unlockCount'] as num?)?.toInt() ?? 0,
+      launchCount: (map['launchCount'] as num?)?.toInt() ?? 0,
+      notificationCount: (map['notificationCount'] as num?)?.toInt() ?? 0,
+      dailyGoalMinutes: (map['dailyGoalMinutes'] as num?)?.toInt() ?? 0,
+      longestSessionMs: (map['longestSessionMs'] as num?)?.toInt() ?? 0,
+      longestSessionPackage: map['longestSessionPackage'] as String?,
+      longestSessionAppName: map['longestSessionAppName'] as String?,
+      dailyTotals: rawDaily
+          .whereType<Map>()
+          .map(ScreenTimeDailyTotal.fromMap)
+          .toList(),
+      hourlyMs: rawHourly.map((e) => (e as num?)?.toInt() ?? 0).toList(),
+      apps: rawApps.whereType<Map>().map(ScreenTimeAppUsage.fromMap).toList(),
+      sessions: rawSessions
+          .whereType<Map>()
+          .map(ScreenTimeSession.fromMap)
+          .toList(),
+      unlocks: rawUnlocks.map((e) => (e as num?)?.toInt() ?? 0).toList(),
     );
   }
 }

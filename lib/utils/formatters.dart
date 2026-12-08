@@ -20,6 +20,17 @@ String formatTimeHm(int epochMs) {
   return '$hh:$mm';
 }
 
+String formatClock12h(int epochMs, {bool includeSeconds = false}) {
+  final dt = DateTime.fromMillisecondsSinceEpoch(epochMs);
+  final h24 = dt.hour;
+  final suffix = h24 >= 12 ? 'PM' : 'AM';
+  final h12 = h24 % 12 == 0 ? 12 : h24 % 12;
+  final mm = dt.minute.toString().padLeft(2, '0');
+  if (!includeSeconds) return '$h12:$mm $suffix';
+  final ss = dt.second.toString().padLeft(2, '0');
+  return '$h12:$mm:$ss $suffix';
+}
+
 String formatRelativeOrTime(int epochMs, {DateTime? now}) {
   final current = now ?? DateTime.now();
   final dt = DateTime.fromMillisecondsSinceEpoch(epochMs);
@@ -53,6 +64,17 @@ String formatDayHeader(int epochMs, {DateTime? now}) {
   return '${dt.day} ${_months[dt.month - 1]} ${dt.year}';
 }
 
+String formatTimelineDayHeader(int epochMs, {DateTime? now}) {
+  final current = now ?? DateTime.now();
+  final dt = DateTime.fromMillisecondsSinceEpoch(epochMs);
+  final datePart = '${_months[dt.month - 1]} ${dt.day}';
+  if (_isSameDay(current, dt)) return 'Today • $datePart';
+  final yesterday = current.subtract(const Duration(days: 1));
+  if (_isSameDay(yesterday, dt)) return 'Yesterday • $datePart';
+  if (current.year == dt.year) return datePart;
+  return '$datePart, ${dt.year}';
+}
+
 String formatFullDateTime(int epochMs) {
   final dt = DateTime.fromMillisecondsSinceEpoch(epochMs);
   final ss = dt.second.toString().padLeft(2, '0');
@@ -76,6 +98,19 @@ String formatDurationMs(int durationMs) {
     return minutes > 0 ? '${hours}h ${minutes}m' : '${hours}h';
   }
   return seconds > 0 ? '${minutes}m ${seconds}s' : '${minutes}m';
+}
+
+String formatScreenTimeMs(int durationMs) {
+  if (durationMs <= 0) return '0m';
+  final totalSeconds = durationMs ~/ 1000;
+  if (totalSeconds < 60) return '< 1m';
+  final totalMinutes = durationMs ~/ 60000;
+  final hours = totalMinutes ~/ 60;
+  final minutes = totalMinutes % 60;
+  if (hours > 0) {
+    return minutes > 0 ? '${hours}h ${minutes}m' : '${hours}h';
+  }
+  return '${minutes}m';
 }
 
 bool isSameCalendarDay(int aMs, int bMs) {

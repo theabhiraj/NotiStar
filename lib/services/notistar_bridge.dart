@@ -19,7 +19,21 @@ abstract class NotistarApi {
     int limit = 100,
     int offset = 0,
     String? search,
+    String? searchField,
     String? packageName,
+    List<String>? packageNames,
+    String? filterMode,
+    bool starredOnly = false,
+    bool includeMuted = false,
+    int? fromMs,
+    int? toMs,
+    String? sortOrder,
+  });
+  Future<int> countNotifications({
+    String? search,
+    String? searchField,
+    String? packageName,
+    List<String>? packageNames,
     String? filterMode,
     bool starredOnly = false,
     bool includeMuted = false,
@@ -49,6 +63,15 @@ abstract class NotistarApi {
     bool? toggleIgnored,
   });
   Future<Uint8List?> getAppIcon(String packageName);
+  Future<void> moveTaskToBack();
+  Future<bool> openUsageAccessSettings();
+  Future<bool> openAccessibilitySettings();
+  Future<ScreenTimeReport> getScreenTimeReport({
+    int dayOffset = 0,
+    int? dayStartMs,
+  });
+  Future<bool> setScreenTimeGoal({String? packageName, required int goalMinutes});
+  Future<bool> setStrictLimitMode(bool strict);
   Future<ExportResult> exportJson();
   Future<ImportResult> importJson();
 }
@@ -130,12 +153,15 @@ class MethodChannelNotistarApi implements NotistarApi {
     int limit = 100,
     int offset = 0,
     String? search,
+    String? searchField,
     String? packageName,
+    List<String>? packageNames,
     String? filterMode,
     bool starredOnly = false,
     bool includeMuted = false,
     int? fromMs,
     int? toMs,
+    String? sortOrder,
   }) async {
     final list = await _methodChannel.invokeMethod<List<dynamic>>(
       'getNotifications',
@@ -143,12 +169,15 @@ class MethodChannelNotistarApi implements NotistarApi {
         'limit': limit,
         'offset': offset,
         'search': search,
+        'searchField': searchField,
         'packageName': packageName,
+        'packageNames': packageNames,
         'filterMode': filterMode,
         'starredOnly': starredOnly,
         'includeMuted': includeMuted,
         'fromMs': fromMs,
         'toMs': toMs,
+        'sortOrder': sortOrder,
       },
     );
     if (list == null) return [];
@@ -156,6 +185,35 @@ class MethodChannelNotistarApi implements NotistarApi {
         .whereType<Map<dynamic, dynamic>>()
         .map(NotificationRecord.fromMap)
         .toList();
+  }
+
+  @override
+  Future<int> countNotifications({
+    String? search,
+    String? searchField,
+    String? packageName,
+    List<String>? packageNames,
+    String? filterMode,
+    bool starredOnly = false,
+    bool includeMuted = false,
+    int? fromMs,
+    int? toMs,
+  }) async {
+    final count = await _methodChannel.invokeMethod<int>(
+      'countNotifications',
+      {
+        'search': search,
+        'searchField': searchField,
+        'packageName': packageName,
+        'packageNames': packageNames,
+        'filterMode': filterMode,
+        'starredOnly': starredOnly,
+        'includeMuted': includeMuted,
+        'fromMs': fromMs,
+        'toMs': toMs,
+      },
+    );
+    return count ?? 0;
   }
 
   @override
@@ -301,6 +359,60 @@ class MethodChannelNotistarApi implements NotistarApi {
 
     _pendingIconRequests[packageName] = future;
     return future;
+  }
+
+  @override
+  Future<void> moveTaskToBack() async {
+    await _methodChannel.invokeMethod<void>('moveTaskToBack');
+  }
+
+  @override
+  Future<bool> openUsageAccessSettings() async {
+    final res = await _methodChannel.invokeMethod<bool>('openUsageAccessSettings');
+    return res ?? false;
+  }
+
+  @override
+  Future<bool> openAccessibilitySettings() async {
+    final res = await _methodChannel.invokeMethod<bool>('openAccessibilitySettings');
+    return res ?? false;
+  }
+
+  @override
+  Future<ScreenTimeReport> getScreenTimeReport({
+    int dayOffset = 0,
+    int? dayStartMs,
+  }) async {
+    final map = await _methodChannel.invokeMethod<Map<dynamic, dynamic>>(
+      'getScreenTimeReport',
+      {
+        'dayOffset': dayOffset,
+        'dayStartMs': ?dayStartMs,
+      },
+    );
+    if (map == null) return ScreenTimeReport.empty;
+    return ScreenTimeReport.fromMap(map);
+  }
+
+  @override
+  Future<bool> setScreenTimeGoal({
+    String? packageName,
+    required int goalMinutes,
+  }) async {
+    final res = await _methodChannel.invokeMethod<bool>(
+      'setScreenTimeGoal',
+      {'packageName': packageName, 'goalMinutes': goalMinutes},
+    );
+    return res ?? false;
+  }
+
+  @override
+  Future<bool> setStrictLimitMode(bool strict) async {
+    final res = await _methodChannel.invokeMethod<bool>(
+      'setStrictLimitMode',
+      {'strict': strict},
+    );
+    return res ?? false;
   }
 
   @override

@@ -2,6 +2,7 @@ package com.abhiraj.notistar
 
 import android.content.Context
 import android.content.SharedPreferences
+import org.json.JSONObject
 
 object NotistarPrefs {
     private const val PREFS_NAME = "notistar_prefs"
@@ -9,6 +10,10 @@ object NotistarPrefs {
     private const val KEY_KEEP_ALIVE_ENABLED = "keep_alive_enabled"
     private const val KEY_DEDUP_WINDOW_MS = "dedup_window_ms"
     private const val KEY_IGNORED_PACKAGES = "ignored_packages"
+    private const val KEY_DAILY_SCREEN_GOAL_MIN = "daily_screen_goal_min"
+    private const val KEY_APP_SCREEN_GOALS = "app_screen_goals"
+    private const val KEY_STRICT_LIMIT_MODE = "strict_limit_mode"
+    private const val KEY_APP_TEMP_SNOOZES = "app_temp_snoozes"
 
     private fun prefs(context: Context): SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -45,6 +50,75 @@ object NotistarPrefs {
             current.remove(packageName)
         }
         prefs(context).edit().putStringSet(KEY_IGNORED_PACKAGES, current).apply()
+    }
+
+    fun getDailyScreenGoalMinutes(context: Context): Int =
+        prefs(context).getInt(KEY_DAILY_SCREEN_GOAL_MIN, 0).coerceAtLeast(0)
+
+    fun setDailyScreenGoalMinutes(context: Context, minutes: Int) {
+        prefs(context).edit().putInt(KEY_DAILY_SCREEN_GOAL_MIN, minutes.coerceAtLeast(0)).apply()
+    }
+
+    fun getAppScreenGoalMinutes(context: Context): Map<String, Int> {
+        val raw = prefs(context).getString(KEY_APP_SCREEN_GOALS, null) ?: return emptyMap()
+        return try {
+            val json = JSONObject(raw)
+            val result = HashMap<String, Int>()
+            val keys = json.keys()
+            while (keys.hasNext()) {
+                val pkg = keys.next()
+                val min = json.optInt(pkg, 0)
+                if (min > 0) result[pkg] = min
+            }
+            result
+        } catch (_: Exception) {
+            emptyMap()
+        }
+    }
+
+    fun setAppScreenGoalMinutes(context: Context, packageName: String, minutes: Int) {
+        val current = getAppScreenGoalMinutes(context).toMutableMap()
+        if (minutes <= 0) {
+            current.remove(packageName)
+        } else {
+            current[packageName] = minutes
+        }
+        val json = JSONObject()
+        for ((k, v) in current) {
+            json.put(k, v)
+        }
+        prefs(context).edit().putString(KEY_APP_SCREEN_GOALS, json.toString()).apply()
+    }
+
+    fun isStrictLimitMode(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_STRICT_LIMIT_MODE, false)
+
+    fun setStrictLimitMode(context: Context, strict: Boolean) {
+        prefs(context).edit().putBoolean(KEY_STRICT_LIMIT_MODE, strict).apply()
+    }
+
+    fun getAppTempSnoozeUntil(context: Context, packageName: String): Long {
+        val raw = prefs(context).getString(KEY_APP_TEMP_SNOOZES, null) ?: return 0L
+        return try {
+            JSONObject(raw).optLong(packageName, 0L)
+        } catch (_: Exception) {
+            0L
+        }
+    }
+
+    fun setAppTempSnoozeUntil(context: Context, packageName: String, untilMs: Long) {
+        val raw = prefs(context).getString(KEY_APP_TEMP_SNOOZES, null)
+        val json = try {
+            if (raw != null) JSONObject(raw) else JSONObject()
+        } catch (_: Exception) {
+            JSONObject()
+        }
+        if (untilMs <= 0L) {
+            json.remove(packageName)
+        } else {
+            json.put(packageName, untilMs)
+        }
+        prefs(context).edit().putString(KEY_APP_TEMP_SNOOZES, json.toString()).apply()
     }
 
     fun toMap(context: Context): Map<String, Any> = mapOf(

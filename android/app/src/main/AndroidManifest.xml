@@ -17,6 +17,10 @@
     <uses-permission
         android:name="android.permission.QUERY_ALL_PACKAGES"
         tools:ignore="QueryAllPackagesPermission" />
+    <!-- Optional: enables on-device Digital Wellbeing-style Screen Time analytics -->
+    <uses-permission
+        android:name="android.permission.PACKAGE_USAGE_STATS"
+        tools:ignore="ProtectedPermissions" />
 
     <application
         android:label="NotiStar"
@@ -52,6 +56,28 @@
                 <action android:name="android.service.notification.NotificationListenerService" />
             </intent-filter>
         </service>
+
+        <!-- Optional AccessibilityService for enforcing user-configured daily app limits -->
+        <service
+            android:name=".NotistarAppBlockerService"
+            android:label="NotiStar App Guard"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/app_blocker_service_config" />
+        </service>
+
+        <activity
+            android:name=".AppLimitBlockedActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:launchMode="singleTop"
+            android:noHistory="true"
+            android:theme="@style/NormalTheme" />
 
         <!-- Persistent foreground service (like companion watch apps) to resist OEM background killers -->
         <service

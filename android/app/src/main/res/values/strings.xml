@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_blocker_description">Enforces your daily app time budgets locally by showing a focus lock screen when a limited app exceeds its daily goal. Reads zero screen text.</string>
+</resources>

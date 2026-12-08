@@ -1,15 +1,20 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../models/notification_models.dart';
 import '../services/notistar_bridge.dart';
 import '../utils/formatters.dart';
+import '../utils/search_matcher.dart';
 import '../widgets/app_icon_avatar.dart';
+import '../widgets/date_filter_sheet.dart';
 import '../widgets/notification_detail_sheet.dart';
 import '../widgets/notification_tile.dart';
 import '../widgets/person_call_history_sheet.dart';
+import '../widgets/screen_time_tab.dart';
 import '../widgets/service_health_sheet.dart';
+import 'settings_screen.dart';
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key, required this.api});
@@ -24,38 +29,45 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   static const int _pageSize = 60;
 
   int _tabIndex = 0;
+  bool _showAppsView = false;
 
   ServiceStatus _status = ServiceStatus.initial;
   CaptureSettings _settings = CaptureSettings.defaults;
   ArchiveStats _stats = ArchiveStats.empty;
 
   List<NotificationRecord> _notifications = [];
-  List<NotificationRecord> _starredNotifications = [];
   List<AppSummary> _appSummaries = [];
+  int _matchingCount = 0;
+
+  ScreenTimeReport _screenTimeReport = ScreenTimeReport.empty;
+  bool _loadingScreenTime = true;
+  int _screenTimeDayOffset = 0;
+  int? _screenTimeDayStartMs;
 
   bool _loadingFeed = true;
   bool _loadingMore = false;
   bool _hasMore = true;
 
   final TextEditingController _searchController = TextEditingController();
-  final TextEditingController _starredSearchController =
-      TextEditingController();
   final TextEditingController _appsSearchController = TextEditingController();
+  final FocusNode _feedSearchFocusNode = FocusNode();
+  final FocusNode _appsSearchFocusNode = FocusNode();
   final ScrollController _feedScrollController = ScrollController();
   Timer? _searchDebounce;
   StreamSubscription<Map<dynamic, dynamic>>? _eventSub;
 
-  String _searchQuery = '';
-  String _starredSearchQuery = '';
+  FeedSearchFilters _filters = FeedSearchFilters.empty;
+  int _feedRequestSeq = 0;
   String _appsSearchQuery = '';
-  String? _selectedPackage;
-  String? _selectedAppName;
-  String _filterMode = 'all';
-  bool _todayOnly = false;
-  DateTime? _selectedDate;
   bool _hideCallLogBanner = false;
-  bool _selectionMode = false;
-  final Set<int> _selectedIds = {};
+
+  bool get _isAllSelected =>
+      !_showAppsView &&
+      _filters.selectedPackages.isEmpty &&
+      _filters.filterMode == 'all' &&
+      !_filters.starredOnly &&
+      _filters.timePreset == 'any' &&
+      _filters.sortOrder == 'newest';
 
   @override
   void initState() {
@@ -72,8 +84,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     _searchDebounce?.cancel();
     _eventSub?.cancel();
     _searchController.dispose();
-    _starredSearchController.dispose();
     _appsSearchController.dispose();
+    _feedSearchFocusNode.dispose();
+    _appsSearchFocusNode.dispose();
     _feedScrollController.dispose();
     super.dispose();
   }
@@ -81,7 +94,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
-      _refreshAll();
+      _refreshAll(silent: true);
     }
   }
 
@@ -131,11 +144,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                     ? n.copyWith(removedAt: removedAt)
                     : n)
                 .toList();
-            _starredNotifications = _starredNotifications
-                .map((n) => n.notificationKey == key && n.removedAt == null
-                    ? n.copyWith(removedAt: removedAt)
-                    : n)
-                .toList();
           });
         }
       }
@@ -145,43 +153,46 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   void _handleLiveNotificationAdded(NotificationRecord record) {
     if (!mounted) return;
     if (_settings.ignoredPackages.contains(record.packageName)) return;
-    final matchesPackage =
-        _selectedPackage == null || record.packageName == _selectedPackage;
-    final matchesMode = _selectedPackage != null ||
-        switch (_filterMode) {
-          'system_ui' => record.isSystemUi,
-          'calls' => record.isCall,
-          'deleted' => record.isDeletedNotice,
-          _ => true,
-        };
-    final fromMs = _fromFilterMs();
-    final toMs = _toFilterMs();
+
+    final matchesPackage = _filters.selectedPackages.isEmpty ||
+        _filters.selectedPackages.contains(record.packageName);
+    final matchesMode = switch (_filters.filterMode) {
+      'calls' => record.isCall,
+      'deleted' => record.isDeletedNotice,
+      _ => true,
+    };
+    final matchesStarred = !_filters.starredOnly || record.isStarred;
+    final fromMs = _filters.fromMs;
+    final toMs = _filters.toMs;
     final matchesDate = (fromMs == null || record.capturedAt >= fromMs) &&
         (toMs == null || record.capturedAt <= toMs);
-    final query = _searchQuery.trim().toLowerCase();
-    final matchesQuery = query.isEmpty ||
-        record.appName.toLowerCase().contains(query) ||
-        record.displayTitle.toLowerCase().contains(query) ||
-        record.displayBody.toLowerCase().contains(query) ||
-        record.packageName.toLowerCase().contains(query);
+    final matchesQuery = matchesNotificationRecord(record, _filters.query);
 
     final isToday = isSameCalendarDay(
       record.capturedAt,
       DateTime.now().millisecondsSinceEpoch,
     );
 
+    final matchesCurrentFilter = matchesPackage &&
+        matchesMode &&
+        matchesStarred &&
+        matchesDate &&
+        matchesQuery;
+
     setState(() {
-      if (matchesPackage &&
-          matchesMode &&
-          matchesDate &&
-          matchesQuery &&
-          !_notifications.any((e) => e.id == record.id)) {
+      if (matchesCurrentFilter && !_notifications.any((e) => e.id == record.id)) {
         final updated = [record, ..._notifications]
           ..sort((a, b) {
-            final cmp = b.capturedAt.compareTo(a.capturedAt);
-            return cmp != 0 ? cmp : b.id.compareTo(a.id);
+            final cmp = _filters.sortOrder == 'oldest'
+                ? a.capturedAt.compareTo(b.capturedAt)
+                : b.capturedAt.compareTo(a.capturedAt);
+            if (cmp != 0) return cmp;
+            return _filters.sortOrder == 'oldest'
+                ? a.id.compareTo(b.id)
+                : b.id.compareTo(a.id);
           });
         _notifications = updated;
+        _matchingCount++;
       }
       _stats = ArchiveStats(
         totalCount: _stats.totalCount + 1,
@@ -195,15 +206,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         dbSizeBytes: _stats.dbSizeBytes,
       );
     });
+    _loadApps();
   }
 
   void _handleLiveNotificationUpdated(NotificationRecord record) {
     if (!mounted) return;
     setState(() {
       _notifications = _notifications
-          .map((n) => n.id == record.id ? record : n)
-          .toList();
-      _starredNotifications = _starredNotifications
           .map((n) => n.id == record.id ? record : n)
           .toList();
     });
@@ -213,7 +222,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     await _refreshAll();
   }
 
-  Future<void> _refreshAll() async {
+  Future<void> _refreshAll({bool silent = false}) async {
     try {
       final statusFuture = widget.api.ensureListenerBound();
       final settingsFuture = widget.api.getSettings();
@@ -231,9 +240,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       });
 
       await Future.wait([
-        _loadFeed(reset: true),
-        _loadStarred(),
+        _loadFeed(reset: true, silent: silent),
         _loadApps(),
+        _loadScreenTime(silent: silent),
       ]);
     } catch (_) {
       if (mounted) {
@@ -242,59 +251,62 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
   }
 
-  int? _fromFilterMs() {
-    if (_selectedDate != null) {
-      return DateTime(
-        _selectedDate!.year,
-        _selectedDate!.month,
-        _selectedDate!.day,
-      ).millisecondsSinceEpoch;
-    }
-    if (!_todayOnly) return null;
-    final now = DateTime.now();
-    return DateTime(now.year, now.month, now.day).millisecondsSinceEpoch;
-  }
-
-  int? _toFilterMs() {
-    if (_selectedDate == null) return null;
-    return DateTime(
-      _selectedDate!.year,
-      _selectedDate!.month,
-      _selectedDate!.day,
-      23,
-      59,
-      59,
-      999,
-    ).millisecondsSinceEpoch;
-  }
-
-  Future<void> _loadFeed({required bool reset}) async {
+  Future<void> _loadFeed({required bool reset, bool silent = false}) async {
+    late final int seq;
     if (reset) {
-      setState(() {
-        _loadingFeed = true;
-        _hasMore = true;
-      });
+      seq = ++_feedRequestSeq;
+      if (!silent) {
+        setState(() {
+          _loadingFeed = true;
+          _hasMore = true;
+        });
+      }
     } else {
       if (_loadingMore || !_hasMore) return;
+      seq = _feedRequestSeq;
       setState(() => _loadingMore = true);
     }
 
     final offset = reset ? 0 : _notifications.length;
+    final cleanQuery = _filters.query.trim();
+    final pkgList = _filters.selectedPackages.isEmpty
+        ? null
+        : _filters.selectedPackages.toList();
+    final fromMs = _filters.fromMs;
+    final toMs = _filters.toMs;
+
     try {
-      final items = await widget.api.getNotifications(
+      final itemsFuture = widget.api.getNotifications(
         limit: _pageSize,
         offset: offset,
-        search: _searchQuery.trim().isEmpty ? null : _searchQuery.trim(),
-        packageName: _selectedPackage,
-        filterMode: _selectedPackage == null ? _filterMode : null,
-        fromMs: _fromFilterMs(),
-        toMs: _toFilterMs(),
+        search: cleanQuery.isEmpty ? null : cleanQuery,
+        packageNames: pkgList,
+        filterMode: _filters.filterMode == 'all' ? null : _filters.filterMode,
+        starredOnly: _filters.starredOnly,
+        fromMs: fromMs,
+        toMs: toMs,
+        sortOrder: _filters.sortOrder == 'newest' ? null : _filters.sortOrder,
       );
+      final countFuture = reset
+          ? widget.api.countNotifications(
+              search: cleanQuery.isEmpty ? null : cleanQuery,
+              packageNames: pkgList,
+              filterMode:
+                  _filters.filterMode == 'all' ? null : _filters.filterMode,
+              starredOnly: _filters.starredOnly,
+              fromMs: fromMs,
+              toMs: toMs,
+            )
+          : Future.value(_matchingCount);
 
-      if (!mounted) return;
+      final items = await itemsFuture;
+      final count = await countFuture;
+
+      if (!mounted || seq != _feedRequestSeq) return;
       setState(() {
         if (reset) {
           _notifications = items;
+          _matchingCount = count;
           _loadingFeed = false;
         } else {
           final existingIds = _notifications.map((e) => e.id).toSet();
@@ -307,7 +319,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         _hasMore = items.length >= _pageSize;
       });
     } catch (_) {
-      if (!mounted) return;
+      if (!mounted || seq != _feedRequestSeq) return;
       setState(() {
         _loadingFeed = false;
         _loadingMore = false;
@@ -315,14 +327,25 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _loadStarred() async {
-    final items = await widget.api.getNotifications(
-      limit: 200,
-      offset: 0,
-      starredOnly: true,
-    );
-    if (!mounted) return;
-    setState(() => _starredNotifications = items);
+  Future<void> _loadScreenTime({bool silent = false}) async {
+    if (!silent) {
+      setState(() => _loadingScreenTime = true);
+    }
+    try {
+      final report = await widget.api.getScreenTimeReport(
+        dayOffset: _screenTimeDayOffset,
+        dayStartMs: _screenTimeDayStartMs,
+      );
+      if (!mounted) return;
+      setState(() {
+        _screenTimeReport = report;
+        _screenTimeDayOffset = report.dayOffset;
+        _loadingScreenTime = false;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _loadingScreenTime = false);
+    }
   }
 
   Future<void> _loadApps() async {
@@ -332,19 +355,49 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   void _onFeedScroll() {
+    if (_showAppsView) return;
     if (_feedScrollController.position.pixels >=
         _feedScrollController.position.maxScrollExtent - 300) {
       _loadFeed(reset: false);
     }
   }
 
-  void _onSearchChanged(String value) {
+  void _onSearchChanged(String value, {bool immediate = false}) {
     _searchDebounce?.cancel();
-    _searchDebounce = Timer(const Duration(milliseconds: 250), () {
+    setState(() => _filters = _filters.copyWith(query: value));
+    if (immediate) {
+      _loadFeed(reset: true);
+      return;
+    }
+    _searchDebounce = Timer(const Duration(milliseconds: 200), () {
       if (!mounted) return;
-      setState(() => _searchQuery = value);
       _loadFeed(reset: true);
     });
+  }
+
+  void _onAppsSearchChanged(String value) {
+    setState(() => _appsSearchQuery = value);
+  }
+
+  void _selectAppFromFilter(AppSummary app) {
+    final q = _filters.query.trim().toLowerCase();
+    final clearQuery = q.isNotEmpty &&
+        (app.appName.toLowerCase().contains(q) ||
+            app.packageName.toLowerCase().contains(q));
+    if (clearQuery) {
+      _searchDebounce?.cancel();
+      _searchController.clear();
+    }
+    _appsSearchController.clear();
+    setState(() {
+      _showAppsView = false;
+      _appsSearchQuery = '';
+      _filters = _filters.copyWith(
+        query: clearQuery ? '' : _filters.query,
+        selectedPackages: {app.packageName},
+      );
+    });
+    _loadFeed(reset: true);
   }
 
   Future<void> _toggleStar(NotificationRecord record) async {
@@ -352,30 +405,35 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     final ok = await widget.api.setStarred(record.id, next);
     if (!ok || !mounted) return;
     setState(() {
-      _notifications = _notifications
-          .map((n) => n.id == record.id ? n.copyWith(isStarred: next) : n)
-          .toList();
-      if (!next) {
-        _starredNotifications.removeWhere((n) => n.id == record.id);
+      if (_filters.starredOnly && !next) {
+        _notifications.removeWhere((n) => n.id == record.id);
+        if (_matchingCount > 0) _matchingCount -= 1;
       } else {
-        _starredNotifications = _starredNotifications
-            .map((n) => n.id == record.id ? n.copyWith(isStarred: true) : n)
+        _notifications = _notifications
+            .map((n) => n.id == record.id ? n.copyWith(isStarred: next) : n)
             .toList();
       }
     });
-    await Future.wait([_loadStarred(), _refreshStats()]);
+    await _refreshStats();
   }
 
-  List<NotificationRecord> get _filteredStarredNotifications {
-    final q = _starredSearchQuery.trim().toLowerCase();
-    if (q.isEmpty) return _starredNotifications;
-    return _starredNotifications.where((r) {
-      return r.appName.toLowerCase().contains(q) ||
-          r.displayTitle.toLowerCase().contains(q) ||
-          r.displayBody.toLowerCase().contains(q) ||
-          (r.conversationTitle?.toLowerCase().contains(q) ?? false) ||
-          r.packageName.toLowerCase().contains(q);
-    }).toList();
+  void _toggleStarredFilter() {
+    setState(() {
+      _showAppsView = false;
+      _filters = _filters.copyWith(starredOnly: !_filters.starredOnly);
+    });
+    _loadFeed(reset: true);
+  }
+
+  Future<void> _copyRecord(NotificationRecord record) async {
+    final text = [record.displayTitle, record.displayBody]
+        .where((s) => s.trim().isNotEmpty)
+        .join('\n');
+    await Clipboard.setData(ClipboardData(text: text));
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('Copied to clipboard')),
+    );
   }
 
   List<AppSummary> get _filteredAppSummaries {
@@ -387,96 +445,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }).toList();
   }
 
-  List<NotificationRecord> get _visibleRecords =>
-      _tabIndex == 1 ? _filteredStarredNotifications : _notifications;
-
-  void _enterSelectionMode([NotificationRecord? initial]) {
-    setState(() {
-      _selectionMode = true;
-      _selectedIds.clear();
-      if (initial != null) {
-        _selectedIds.add(initial.id);
-      }
-    });
-  }
-
-  void _exitSelectionMode() {
-    setState(() {
-      _selectionMode = false;
-      _selectedIds.clear();
-    });
-  }
-
-  void _toggleSelection(NotificationRecord record) {
-    setState(() {
-      if (_selectedIds.contains(record.id)) {
-        _selectedIds.remove(record.id);
-        if (_selectedIds.isEmpty) {
-          _selectionMode = false;
-        }
-      } else {
-        _selectedIds.add(record.id);
-      }
-    });
-  }
-
-  void _toggleSelectAllVisible() {
-    final visible = _visibleRecords;
-    if (visible.isEmpty) return;
-    setState(() {
-      final allSelected =
-          visible.every((record) => _selectedIds.contains(record.id));
-      if (allSelected) {
-        _selectedIds.clear();
-      } else {
-        _selectedIds
-          ..clear()
-          ..addAll(visible.map((e) => e.id));
-      }
-    });
-  }
-
-  Future<void> _deleteSelected() async {
-    if (_selectedIds.isEmpty) return;
-    final idsToDelete = _selectedIds.toList();
-    final confirm = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text('Delete ${idsToDelete.length} selected?'),
-        content: const Text(
-          'Selected notifications will be permanently removed from NotiStar.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            style: FilledButton.styleFrom(
-              backgroundColor: Theme.of(ctx).colorScheme.error,
-            ),
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('Delete'),
-          ),
-        ],
-      ),
-    );
-    if (confirm != true || !mounted) return;
-
-    final deleted = await widget.api.deleteNotifications(idsToDelete);
-    if (!mounted) return;
-    setState(() {
-      _notifications.removeWhere((n) => _selectedIds.contains(n.id));
-      _starredNotifications.removeWhere((n) => _selectedIds.contains(n.id));
-      _selectionMode = false;
-      _selectedIds.clear();
-    });
-    await Future.wait([_refreshStats(), _loadApps()]);
-    if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Deleted $deleted notifications')),
-      );
+  String _appNameForPackage(String packageName) {
+    for (final app in _appSummaries) {
+      if (app.packageName == packageName) return app.appName;
     }
+    return packageName;
   }
 
   Future<void> _refreshStats() async {
@@ -493,9 +466,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     if (!mounted) return;
     setState(() {
       _settings = updated;
-      if (!currentlyIgnored && _selectedPackage == packageName) {
-        _selectedPackage = null;
-        _selectedAppName = null;
+      if (!currentlyIgnored && _filters.selectedPackages.contains(packageName)) {
+        final next = Set<String>.from(_filters.selectedPackages)
+          ..remove(packageName);
+        _filters = _filters.copyWith(selectedPackages: next);
       }
     });
     await _refreshAll();
@@ -504,22 +478,24 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       SnackBar(
         content: Text(
           currentlyIgnored
-              ? 'Unmuted $appName'
-              : 'Muted $appName — moved to Settings > Muted apps',
+              ? 'Unmuted $appName — visible in Feed again'
+              : 'Muted $appName — still saved under Settings > Muted apps',
         ),
       ),
     );
   }
 
   void _openPersonCallHistory(NotificationRecord record) {
+    final personName = record.displayTitle;
+    final phoneNumber = record.subText;
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       useSafeArea: true,
       builder: (_) => PersonCallHistorySheet(
         api: widget.api,
-        personName: record.displayTitle,
-        phoneNumber: record.subText,
+        personName: personName,
+        phoneNumber: phoneNumber,
       ),
     );
   }
@@ -538,10 +514,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             record.isCall ? () => _openPersonCallHistory(record) : null,
         onFilterByApp: () {
           setState(() {
-            _selectedPackage = record.packageName;
-            _selectedAppName = record.appName;
-            _filterMode = 'all';
             _tabIndex = 0;
+            _showAppsView = false;
+            _filters = _filters.copyWith(
+              selectedPackages: {record.packageName},
+            );
           });
           _loadFeed(reset: true);
         },
@@ -551,141 +528,22 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     );
   }
 
-  Future<void> _openAppPickerSheet() async {
-    final apps = await widget.api.getAppSummaries();
-    if (!mounted) return;
-    String query = '';
-    await showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      useSafeArea: true,
-      builder: (ctx) {
-        return StatefulBuilder(
-          builder: (ctx, setSheetState) {
-            final filtered = query.trim().isEmpty
-                ? apps
-                : apps
-                    .where((a) =>
-                        a.appName.toLowerCase().contains(query.toLowerCase()) ||
-                        a.packageName
-                            .toLowerCase()
-                            .contains(query.toLowerCase()))
-                    .toList();
-
-            return DraggableScrollableSheet(
-              initialChildSize: 0.65,
-              minChildSize: 0.4,
-              maxChildSize: 0.9,
-              expand: false,
-              builder: (ctx, scrollController) {
-                return Column(
-                  children: [
-                    const SizedBox(height: 8),
-                    Container(
-                      width: 36,
-                      height: 4,
-                      decoration: BoxDecoration(
-                        color: Theme.of(ctx).colorScheme.outlineVariant,
-                        borderRadius: BorderRadius.circular(2),
-                      ),
-                    ),
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
-                      child: Row(
-                        children: [
-                          Text(
-                            'Filter by App',
-                            style: Theme.of(ctx)
-                                .textTheme
-                                .titleMedium
-                                ?.copyWith(fontWeight: FontWeight.w700),
-                          ),
-                          const Spacer(),
-                          if (_selectedPackage != null)
-                            TextButton(
-                              onPressed: () {
-                                Navigator.of(ctx).pop();
-                                setState(() {
-                                  _selectedPackage = null;
-                                  _selectedAppName = null;
-                                });
-                                _loadFeed(reset: true);
-                              },
-                              child: const Text('Show All'),
-                            ),
-                        ],
-                      ),
-                    ),
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-                      child: TextField(
-                        onChanged: (v) => setSheetState(() => query = v),
-                        decoration: InputDecoration(
-                          hintText: 'Search apps...',
-                          prefixIcon: const Icon(Icons.search_rounded),
-                          isDense: true,
-                          filled: true,
-                          border: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(12),
-                            borderSide: BorderSide.none,
-                          ),
-                        ),
-                      ),
-                    ),
-                    Expanded(
-                      child: filtered.isEmpty
-                          ? const Center(child: Text('No apps recorded yet'))
-                          : ListView.builder(
-                              controller: scrollController,
-                              itemCount: filtered.length,
-                              itemBuilder: (ctx, idx) {
-                                final app = filtered[idx];
-                                final isSelected =
-                                    app.packageName == _selectedPackage;
-                                return ListTile(
-                                  leading: AppIconAvatar(
-                                    api: widget.api,
-                                    packageName: app.packageName,
-                                    appName: app.appName,
-                                    size: 36,
-                                  ),
-                                  title: Text(
-                                    app.appName,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                  ),
-                                  subtitle: Text(
-                                    '${app.totalCount} notifications',
-                                  ),
-                                  trailing: isSelected
-                                      ? Icon(
-                                          Icons.check_circle_rounded,
-                                          color: Theme.of(ctx)
-                                              .colorScheme
-                                              .primary,
-                                        )
-                                      : null,
-                                  onTap: () {
-                                    Navigator.of(ctx).pop();
-                                    setState(() {
-                                      _selectedPackage = app.packageName;
-                                      _selectedAppName = app.appName;
-                                      _filterMode = 'all';
-                                    });
-                                    _loadFeed(reset: true);
-                                  },
-                                );
-                              },
-                            ),
-                    ),
-                  ],
-                );
-              },
-            );
-          },
-        );
-      },
+  Future<void> _openSettingsScreen() async {
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(
+        builder: (_) => SettingsScreen(
+          api: widget.api,
+          initialSettings: _settings,
+          initialStatus: _status,
+          initialStats: _stats,
+          onOpenDetail: _openDetailSheet,
+          onChanged: _refreshAll,
+        ),
+      ),
     );
+    if (mounted) {
+      await _refreshAll();
+    }
   }
 
   void _openHealthSheet() {
@@ -702,106 +560,196 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     );
   }
 
+  Future<void> _pickFilterDate() async {
+    FocusScope.of(context).unfocus();
+    final selection = await showModalBottomSheet<DateFilterSelection>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (_) => DateFilterSheet(
+        initialPreset: _filters.timePreset,
+        initialRange: _filters.customRange,
+        oldestAt: _stats.oldestAt,
+      ),
+    );
+    if (selection == null || !mounted) return;
+    setState(() {
+      _showAppsView = false;
+      _filters = _filters.copyWith(
+        timePreset: selection.timePreset,
+        customRange: selection.customRange,
+        clearCustomRange: selection.customRange == null,
+      );
+    });
+    _loadFeed(reset: true);
+  }
+
+  void _resetFeedFilters() {
+    _searchDebounce?.cancel();
+    _searchController.clear();
+    _appsSearchController.clear();
+    setState(() {
+      _filters = FeedSearchFilters.empty;
+      _appsSearchQuery = '';
+      _showAppsView = false;
+    });
+    _loadFeed(reset: true);
+  }
+
+  void _handleBackPress(bool didPop, Object? _) {
+    if (didPop) return;
+    if (_appsSearchFocusNode.hasFocus) {
+      _appsSearchFocusNode.unfocus();
+      return;
+    }
+    if (_feedSearchFocusNode.hasFocus) {
+      _feedSearchFocusNode.unfocus();
+      return;
+    }
+    if (_tabIndex != 0) {
+      setState(() => _tabIndex = 0);
+      return;
+    }
+    if (_showAppsView) {
+      _appsSearchController.clear();
+      setState(() {
+        _appsSearchQuery = '';
+        _showAppsView = false;
+      });
+      _loadFeed(reset: true);
+      return;
+    }
+    if (_filters.hasAnyFilter) {
+      _resetFeedFilters();
+      return;
+    }
+    widget.api.moveTaskToBack();
+  }
+
   @override
   Widget build(BuildContext context) {
-    final showSelectButton = _tabIndex == 0 || _tabIndex == 1;
-    return Scaffold(
-      appBar: _selectionMode
-          ? AppBar(
-              leading: IconButton(
-                onPressed: _exitSelectionMode,
-                icon: const Icon(Icons.close_rounded),
-                tooltip: 'Cancel selection',
-              ),
-              title: Text(
-                '${_selectedIds.length} selected',
-                style: const TextStyle(fontWeight: FontWeight.w700),
-              ),
-              actions: [
-                IconButton(
-                  onPressed: _toggleSelectAllVisible,
-                  icon: const Icon(Icons.select_all_rounded),
-                  tooltip: 'Select all',
-                ),
-                IconButton(
-                  onPressed: _selectedIds.isEmpty ? null : _deleteSelected,
-                  icon: const Icon(Icons.delete_outline_rounded),
-                  tooltip: 'Delete selected',
-                ),
-              ],
-            )
-          : AppBar(
-              title: const Text(
-                'NotiStar',
-                style: TextStyle(fontWeight: FontWeight.w700),
-              ),
-              actions: [
-                if (showSelectButton)
-                  IconButton(
-                    onPressed: () => _enterSelectionMode(),
-                    icon: const Icon(Icons.checklist_rounded),
-                    tooltip: 'Select to delete',
-                  ),
-                Padding(
-                  padding: const EdgeInsets.only(right: 12),
-                  child: _StatusPill(
-                    status: _status,
-                    captureEnabled: _settings.captureEnabled,
-                    onTap: _openHealthSheet,
-                  ),
-                ),
-              ],
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: _handleBackPress,
+      child: Scaffold(
+        appBar: AppBar(
+          titleSpacing: 16,
+          title: const Text(
+            'NotiStar',
+            style: TextStyle(
+              fontWeight: FontWeight.w800,
+              fontSize: 22,
+              letterSpacing: -0.4,
             ),
-      body: IndexedStack(
-        index: _tabIndex,
-        children: [
-          _buildFeedTab(),
-          _buildStarredTab(),
-          _buildAppsTab(),
-          _buildSettingsTab(),
-        ],
-      ),
-      bottomNavigationBar: NavigationBar(
-        selectedIndex: _tabIndex,
-        onDestinationSelected: (index) {
-          setState(() {
-            _tabIndex = index;
-            if (_selectionMode) {
-              _selectionMode = false;
-              _selectedIds.clear();
-            }
-          });
-          if (index == 1) _loadStarred();
-          if (index == 2) _loadApps();
-          if (index == 3) _refreshStats();
-        },
-        destinations: const [
-          NavigationDestination(
-            icon: Icon(Icons.notifications_none_rounded),
-            selectedIcon: Icon(Icons.notifications_rounded),
-            label: 'Feed',
           ),
-          NavigationDestination(
-            icon: Icon(Icons.star_outline_rounded),
-            selectedIcon: Icon(Icons.star_rounded),
-            label: 'Starred',
+          actions: [
+            _StatusPill(
+              status: _status,
+              captureEnabled: _settings.captureEnabled,
+              onTap: _openHealthSheet,
+            ),
+            if (_tabIndex == 0) ...[
+              IconButton(
+                onPressed: _toggleStarredFilter,
+                tooltip: 'Starred',
+                icon: Icon(
+                  _filters.starredOnly
+                      ? Icons.star_rounded
+                      : Icons.star_outline_rounded,
+                  color: _filters.starredOnly
+                      ? Colors.amber.shade600
+                      : cs.onSurfaceVariant,
+                ),
+              ),
+              IconButton(
+                onPressed: _openSettingsScreen,
+                icon: Icon(Icons.settings_rounded, color: cs.primary),
+                tooltip: 'Settings',
+              ),
+            ] else
+              const SizedBox(width: 12),
+          ],
+        ),
+        body: IndexedStack(
+          index: _tabIndex,
+          children: [
+            _buildFeedTab(),
+            ScreenTimeTab(
+              api: widget.api,
+              report: _screenTimeReport,
+              loading: _loadingScreenTime,
+              selectedDayOffset: _screenTimeDayOffset,
+              onSelectDayOffset: (offset) {
+                setState(() {
+                  _screenTimeDayOffset = offset;
+                  _screenTimeDayStartMs = null;
+                });
+                _loadScreenTime();
+              },
+              onSelectDateMs: (dayStartMs) {
+                setState(() {
+                  _screenTimeDayStartMs = dayStartMs;
+                });
+                _loadScreenTime();
+              },
+              onRefresh: _loadScreenTime,
+              onRequestUsageAccess: () async {
+                await widget.api.openUsageAccessSettings();
+              },
+              onOpenNotificationDetail: _openDetailSheet,
+              onFilterAppInFeed: (pkg) {
+                setState(() {
+                  _tabIndex = 0;
+                  _showAppsView = false;
+                  _filters = _filters.copyWith(selectedPackages: {pkg});
+                });
+                _loadFeed(reset: true);
+              },
+            ),
+          ],
+        ),
+        bottomNavigationBar: Container(
+          decoration: BoxDecoration(
+            border: Border(
+              top: BorderSide(
+                color: cs.outlineVariant.withValues(alpha: isDark ? 0.55 : 0.75),
+                width: 0.75,
+              ),
+            ),
           ),
-          NavigationDestination(
-            icon: Icon(Icons.apps_outlined),
-            selectedIcon: Icon(Icons.apps_rounded),
-            label: 'Apps',
+          child: NavigationBar(
+            selectedIndex: _tabIndex,
+            onDestinationSelected: (index) {
+              setState(() => _tabIndex = index);
+              if (index == 1) _loadScreenTime(silent: true);
+            },
+            destinations: const [
+              NavigationDestination(
+                icon: Icon(Icons.home_outlined),
+                selectedIcon: Icon(Icons.home_rounded),
+                label: 'Feed',
+              ),
+              NavigationDestination(
+                icon: Icon(Icons.donut_large_outlined),
+                selectedIcon: Icon(Icons.donut_large_rounded),
+                label: 'Screen Time',
+              ),
+            ],
           ),
-          NavigationDestination(
-            icon: Icon(Icons.tune_outlined),
-            selectedIcon: Icon(Icons.tune_rounded),
-            label: 'Settings',
-          ),
-        ],
+        ),
       ),
     );
   }
 
   Widget _buildFeedTab() {
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
+    final highlightTerms = extractHighlightTerms(_filters.query);
+
     return Column(
       children: [
         if (!_status.notificationAccessGranted)
@@ -814,857 +762,630 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         else if (!_status.batteryOptimizationIgnored)
           _BatteryBanner(onTap: _openHealthSheet)
         else if (!_status.callLogGranted &&
-            (!_hideCallLogBanner || _filterMode == 'calls'))
+            (!_hideCallLogBanner || _filters.filterMode == 'calls'))
           _CallLogBanner(
             onAllowPressed: () async {
               await widget.api.requestCallLogPermission();
               await _refreshAll();
             },
-            onDismissPressed: _filterMode == 'calls'
+            onDismissPressed: _filters.filterMode == 'calls'
                 ? null
                 : () => setState(() => _hideCallLogBanner = true),
           ),
-        Padding(
-          padding: const EdgeInsets.fromLTRB(14, 8, 14, 4),
-          child: TextField(
-            controller: _searchController,
-            onChanged: _onSearchChanged,
-            decoration: InputDecoration(
-              hintText: 'Search messages, titles, or apps...',
-              prefixIcon: const Icon(Icons.search_rounded),
-              suffixIcon: _searchQuery.isNotEmpty
-                  ? IconButton(
-                      icon: const Icon(Icons.close_rounded),
-                      onPressed: () {
-                        _searchController.clear();
-                        _onSearchChanged('');
-                      },
-                    )
-                  : null,
-              filled: true,
-              fillColor: Theme.of(context).brightness == Brightness.dark
-                  ? const Color(0xFF171A24)
-                  : Colors.white,
-              isDense: true,
-              enabledBorder: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(16),
-                borderSide: BorderSide(
-                  color: Theme.of(context)
-                      .colorScheme
-                      .outlineVariant
-                      .withValues(alpha: 0.45),
-                ),
-              ),
-              focusedBorder: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(16),
-                borderSide: BorderSide(
-                  color: Theme.of(context).colorScheme.primary,
-                  width: 1.4,
-                ),
-              ),
-            ),
-          ),
-        ),
-        SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-          child: Row(
-            children: [
-              ChoiceChip(
-                label: const Text('All'),
-                selected: _selectedPackage == null && _filterMode == 'all',
-                onSelected: (_) {
-                  setState(() {
-                    _selectedPackage = null;
-                    _selectedAppName = null;
-                    _filterMode = 'all';
-                  });
-                  _loadFeed(reset: true);
-                },
-              ),
-              const SizedBox(width: 8),
-              if (_selectedPackage != null)
-                InputChip(
-                  label: Text(_selectedAppName ?? _selectedPackage!),
-                  selected: true,
-                  onPressed: _openAppPickerSheet,
-                  onDeleted: () {
-                    setState(() {
-                      _selectedPackage = null;
-                      _selectedAppName = null;
-                    });
-                    _loadFeed(reset: true);
-                  },
-                )
-              else
-                ActionChip(
-                  avatar: const Icon(Icons.apps_rounded, size: 16),
-                  label: const Text('Pick app'),
-                  onPressed: _openAppPickerSheet,
-                ),
-              const SizedBox(width: 8),
-              ChoiceChip(
-                label: const Text('Calls'),
-                selected: _selectedPackage == null && _filterMode == 'calls',
-                onSelected: (val) {
-                  setState(() {
-                    _selectedPackage = null;
-                    _selectedAppName = null;
-                    _filterMode = val ? 'calls' : 'all';
-                  });
-                  _loadFeed(reset: true);
-                },
-              ),
-              const SizedBox(width: 8),
-              ChoiceChip(
-                label: const Text('Deleted'),
-                selected: _selectedPackage == null && _filterMode == 'deleted',
-                onSelected: (val) {
-                  setState(() {
-                    _selectedPackage = null;
-                    _selectedAppName = null;
-                    _filterMode = val ? 'deleted' : 'all';
-                  });
-                  _loadFeed(reset: true);
-                },
-              ),
-              const SizedBox(width: 8),
-              ChoiceChip(
-                label: const Text('System UI'),
-                selected: _selectedPackage == null && _filterMode == 'system_ui',
-                onSelected: (val) {
-                  setState(() {
-                    _selectedPackage = null;
-                    _selectedAppName = null;
-                    _filterMode = val ? 'system_ui' : 'all';
-                  });
-                  _loadFeed(reset: true);
-                },
-              ),
-              const SizedBox(width: 8),
-              FilterChip(
-                label: Text('Today (${_stats.todayCount})'),
-                selected: _todayOnly && _selectedDate == null,
-                onSelected: (val) {
-                  setState(() {
-                    _todayOnly = val;
-                    if (val) _selectedDate = null;
-                  });
-                  _loadFeed(reset: true);
-                },
-              ),
-              const SizedBox(width: 8),
-              if (_selectedDate != null)
-                InputChip(
-                  avatar: const Icon(Icons.calendar_today_rounded, size: 15),
-                  label: Text(
-                    formatDayHeader(_selectedDate!.millisecondsSinceEpoch),
-                  ),
-                  selected: true,
-                  onPressed: _pickFilterDate,
-                  onDeleted: () {
-                    setState(() => _selectedDate = null);
-                    _loadFeed(reset: true);
-                  },
-                )
-              else
-                ActionChip(
-                  avatar: const Icon(Icons.calendar_today_rounded, size: 15),
-                  label: const Text('Date'),
-                  onPressed: _pickFilterDate,
-                ),
-            ],
-          ),
-        ),
-        Expanded(
-          child: RefreshIndicator(
-            onRefresh: _refreshAll,
-            child: _loadingFeed
-                ? const Center(child: CircularProgressIndicator())
-                : _notifications.isEmpty
-                    ? ListView(
-                        children: [
-                          SizedBox(
-                            height: MediaQuery.of(context).size.height * 0.48,
-                            child: Center(
-                              child: Padding(
-                                padding: const EdgeInsets.all(24),
-                                child: Column(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    Icon(
-                                      Icons.inbox_rounded,
-                                      size: 54,
-                                      color: Theme.of(context).colorScheme.outline,
-                                    ),
-                                    const SizedBox(height: 12),
-                                    Text(
-                                      _status.notificationAccessGranted
-                                          ? 'No matching notifications yet'
-                                          : 'Enable Notification Access to begin',
-                                      style: Theme.of(context).textTheme.titleMedium,
-                                      textAlign: TextAlign.center,
-                                    ),
-                                    const SizedBox(height: 6),
-                                    Text(
-                                      _status.notificationAccessGranted
-                                          ? 'Incoming notifications are saved locally even when you close NotiStar.'
-                                          : 'Tap "Grant Access" above and enable NotiStar in Android settings.',
-                                      style: Theme.of(context)
-                                          .textTheme
-                                          .bodySmall
-                                          ?.copyWith(
-                                            color: Theme.of(context)
-                                                .colorScheme
-                                                .onSurfaceVariant,
-                                          ),
-                                      textAlign: TextAlign.center,
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ),
-                          ),
-                        ],
-                      )
-                    : ListView.builder(
-                        controller: _feedScrollController,
-                        padding: const EdgeInsets.only(bottom: 24),
-                        itemCount: _notifications.length + (_loadingMore ? 1 : 0),
-                        itemBuilder: (context, index) {
-                          if (index >= _notifications.length) {
-                            return const Padding(
-                              padding: EdgeInsets.all(16),
-                              child: Center(child: CircularProgressIndicator()),
-                            );
-                          }
-                          final record = _notifications[index];
-                          final showHeader = index == 0 ||
-                              !isSameCalendarDay(
-                                _notifications[index - 1].capturedAt,
-                                record.capturedAt,
-                              );
-                          return Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              if (showHeader)
-                                Padding(
-                                  padding:
-                                      const EdgeInsets.fromLTRB(16, 12, 16, 4),
-                                  child: Text(
-                                    formatDayHeader(record.capturedAt),
-                                    style: Theme.of(context)
-                                        .textTheme
-                                        .labelLarge
-                                        ?.copyWith(
-                                          color: Theme.of(context)
-                                              .colorScheme
-                                              .primary,
-                                          fontWeight: FontWeight.w700,
-                                        ),
-                                  ),
-                                ),
-                              NotificationTile(
-                                api: widget.api,
-                                record: record,
-                                selectionMode: _selectionMode,
-                                isSelected: _selectedIds.contains(record.id),
-                                onTap: () => _selectionMode
-                                    ? _toggleSelection(record)
-                                    : _openDetailSheet(record),
-                                onToggleStar: () => _toggleStar(record),
-                                onLongPress: () => _selectionMode
-                                    ? _toggleSelection(record)
-                                    : _enterSelectionMode(record),
-                              ),
-                            ],
-                          );
-                        },
-                      ),
-          ),
-        ),
-      ],
-    );
-  }
-
-  Widget _buildStarredTab() {
-    final filtered = _filteredStarredNotifications;
-    return Column(
-      children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(14, 8, 14, 4),
-          child: TextField(
-            controller: _starredSearchController,
-            onChanged: (val) => setState(() => _starredSearchQuery = val),
-            decoration: InputDecoration(
-              hintText: 'Search starred notifications...',
-              prefixIcon: const Icon(Icons.search_rounded),
-              suffixIcon: _starredSearchQuery.isNotEmpty
-                  ? IconButton(
-                      icon: const Icon(Icons.close_rounded),
-                      onPressed: () {
-                        _starredSearchController.clear();
-                        setState(() => _starredSearchQuery = '');
-                      },
-                    )
-                  : null,
-              filled: true,
-              fillColor: Theme.of(context).brightness == Brightness.dark
-                  ? const Color(0xFF171A24)
-                  : Colors.white,
-              isDense: true,
-              enabledBorder: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(16),
-                borderSide: BorderSide(
-                  color: Theme.of(context)
-                      .colorScheme
-                      .outlineVariant
-                      .withValues(alpha: 0.45),
-                ),
-              ),
-              focusedBorder: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(16),
-                borderSide: BorderSide(
-                  color: Theme.of(context).colorScheme.primary,
-                  width: 1.4,
-                ),
-              ),
-            ),
-          ),
-        ),
-        Expanded(
-          child: filtered.isEmpty
-              ? Center(
-                  child: Padding(
-                    padding: const EdgeInsets.all(24),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          Icons.star_outline_rounded,
-                          size: 54,
-                          color: Theme.of(context).colorScheme.outline,
-                        ),
-                        const SizedBox(height: 12),
-                        Text(
-                          _starredNotifications.isEmpty
-                              ? 'No starred notifications'
-                              : 'No matching starred notifications',
-                          style: Theme.of(context).textTheme.titleMedium,
-                        ),
-                        const SizedBox(height: 6),
-                        Text(
-                          _starredNotifications.isEmpty
-                              ? 'Tap the star icon on any notification to keep it pinned here.'
-                              : 'Try a different search term.',
-                          style: Theme.of(context)
-                              .textTheme
-                              .bodySmall
-                              ?.copyWith(
-                                color: Theme.of(context)
-                                    .colorScheme
-                                    .onSurfaceVariant,
-                              ),
-                          textAlign: TextAlign.center,
-                        ),
-                      ],
-                    ),
-                  ),
-                )
-              : RefreshIndicator(
-                  onRefresh: _loadStarred,
-                  child: ListView.builder(
-                    padding: const EdgeInsets.symmetric(vertical: 8),
-                    itemCount: filtered.length,
-                    itemBuilder: (context, index) {
-                      final record = filtered[index];
-                      return NotificationTile(
-                        api: widget.api,
-                        record: record,
-                        selectionMode: _selectionMode,
-                        isSelected: _selectedIds.contains(record.id),
-                        onTap: () => _selectionMode
-                            ? _toggleSelection(record)
-                            : _openDetailSheet(record),
-                        onToggleStar: () => _toggleStar(record),
-                        onLongPress: () => _selectionMode
-                            ? _toggleSelection(record)
-                            : _enterSelectionMode(record),
-                      );
-                    },
-                  ),
-                ),
-        ),
-      ],
-    );
-  }
-
-  Widget _buildAppsTab() {
-    final filtered = _filteredAppSummaries;
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final cs = Theme.of(context).colorScheme;
-
-    return Column(
-      children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(14, 8, 14, 4),
-          child: TextField(
-            controller: _appsSearchController,
-            onChanged: (val) => setState(() => _appsSearchQuery = val),
-            decoration: InputDecoration(
-              hintText: 'Search apps...',
-              prefixIcon: const Icon(Icons.search_rounded),
-              suffixIcon: _appsSearchQuery.isNotEmpty
-                  ? IconButton(
-                      icon: const Icon(Icons.close_rounded),
-                      onPressed: () {
-                        _appsSearchController.clear();
-                        setState(() => _appsSearchQuery = '');
-                      },
-                    )
-                  : null,
-              filled: true,
-              fillColor: isDark ? const Color(0xFF171A24) : Colors.white,
-              isDense: true,
-              enabledBorder: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(16),
-                borderSide: BorderSide(
-                  color: cs.outlineVariant.withValues(alpha: 0.45),
-                ),
-              ),
-              focusedBorder: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(16),
-                borderSide: BorderSide(color: cs.primary, width: 1.4),
-              ),
-            ),
-          ),
-        ),
-        Expanded(
-          child: filtered.isEmpty
-              ? Center(
-                  child: Padding(
-                    padding: const EdgeInsets.all(24),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Container(
-                          padding: const EdgeInsets.all(18),
-                          decoration: BoxDecoration(
-                            color: cs.primaryContainer.withValues(alpha: 0.45),
-                            shape: BoxShape.circle,
-                          ),
-                          child: Icon(
-                            Icons.apps_rounded,
-                            size: 36,
-                            color: cs.primary,
-                          ),
-                        ),
-                        const SizedBox(height: 14),
-                        Text(
-                          _appSummaries.isEmpty
-                              ? 'Apps that send notifications will appear here.'
-                              : 'No matching apps found.',
-                          style:
-                              Theme.of(context).textTheme.bodyMedium?.copyWith(
-                                    color: cs.onSurfaceVariant,
-                                  ),
-                          textAlign: TextAlign.center,
-                        ),
-                      ],
-                    ),
-                  ),
-                )
-              : RefreshIndicator(
-                  onRefresh: _loadApps,
-                  child: ListView.builder(
-                    padding: const EdgeInsets.fromLTRB(14, 8, 14, 24),
-                    itemCount: filtered.length,
-                    itemBuilder: (context, index) {
-                      final app = filtered[index];
-                      return Card(
-                        margin: const EdgeInsets.only(bottom: 8),
-                        elevation: 0,
-                        color: isDark ? const Color(0xFF171A24) : Colors.white,
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(16),
-                          side: BorderSide(
-                            color: cs.outlineVariant
-                                .withValues(alpha: isDark ? 0.35 : 0.55),
-                          ),
-                        ),
-                        child: ListTile(
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(16),
-                          ),
-                          contentPadding:
-                              const EdgeInsets.fromLTRB(14, 6, 8, 6),
-                          leading: AppIconAvatar(
-                            api: widget.api,
-                            packageName: app.packageName,
-                            appName: app.appName,
-                            size: 42,
-                          ),
-                          title: Text(
-                            app.appName,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(fontWeight: FontWeight.w700),
-                          ),
-                          subtitle: Text(
-                            '${app.totalCount} saved • Last ${formatRelativeOrTime(app.latestAt)}',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                          trailing: IconButton(
-                            tooltip: 'Mute app',
-                            icon: Icon(
-                              Icons.notifications_off_outlined,
-                              color: cs.onSurfaceVariant,
-                            ),
-                            onPressed: () => _togglePackageIgnored(
-                              app.packageName,
-                              app.appName,
-                            ),
-                          ),
-                          onTap: () {
-                            setState(() {
-                              _selectedPackage = app.packageName;
-                              _selectedAppName = app.appName;
-                              _filterMode = 'all';
-                              _tabIndex = 0;
-                            });
-                            _loadFeed(reset: true);
-                          },
-                        ),
-                      );
-                    },
-                  ),
-                ),
-        ),
-      ],
-    );
-  }
-
-  Widget _buildSettingsTab() {
-    final theme = Theme.of(context);
-    final cs = theme.colorScheme;
-    final isDark = theme.brightness == Brightness.dark;
-    final cardColor = isDark ? const Color(0xFF171A24) : Colors.white;
-    final cardShape = RoundedRectangleBorder(
-      borderRadius: BorderRadius.circular(18),
-      side: BorderSide(
-        color: cs.outlineVariant.withValues(alpha: isDark ? 0.35 : 0.55),
-      ),
-    );
-
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(14, 12, 14, 32),
-      children: [
-        Card(
-          elevation: 0,
-          color: cardColor,
-          shape: cardShape,
-          child: Padding(
-            padding: const EdgeInsets.all(16),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    Icon(Icons.analytics_outlined, size: 20, color: cs.primary),
-                    const SizedBox(width: 8),
-                    Text(
-                      'Local Archive Stats',
-                      style: theme.textTheme.titleMedium?.copyWith(
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 14),
-                Row(
-                  children: [
-                    _StatBox(label: 'Total', value: '${_stats.totalCount}'),
-                    const SizedBox(width: 8),
-                    _StatBox(label: 'Today', value: '${_stats.todayCount}'),
-                    const SizedBox(width: 8),
-                    _StatBox(label: 'Starred', value: '${_stats.starredCount}'),
-                    const SizedBox(width: 8),
-                    _StatBox(
-                      label: 'DB Size',
-                      value: formatBytes(_stats.dbSizeBytes),
-                    ),
-                  ],
-                ),
-              ],
-            ),
-          ),
-        ),
-        const SizedBox(height: 14),
-        _SectionHeader(title: 'Background & Capture'),
-        Card(
-          elevation: 0,
-          color: cardColor,
-          shape: cardShape,
-          child: Column(
-            children: [
-              SwitchListTile(
-                title: const Text('Capture incoming notifications'),
-                subtitle: const Text('Master switch for background archiving'),
-                value: _settings.captureEnabled,
-                onChanged: (val) async {
-                  final updated =
-                      await widget.api.updateSettings(captureEnabled: val);
-                  if (mounted) setState(() => _settings = updated);
-                },
-              ),
-              const Divider(height: 1, indent: 16, endIndent: 16),
-              SwitchListTile(
-                title: const Text('Keep-alive foreground service'),
-                subtitle: const Text(
-                  'Shows a silent persistent notification (like watch apps) so OEMs do not kill NotiStar',
-                ),
-                value: _settings.keepAliveEnabled,
-                onChanged: (val) async {
-                  final updated =
-                      await widget.api.updateSettings(keepAliveEnabled: val);
-                  final status = await widget.api.getStatus();
-                  if (mounted) {
-                    setState(() {
-                      _settings = updated;
-                      _status = status;
-                    });
-                  }
-                },
-              ),
-            ],
-          ),
-        ),
-        const SizedBox(height: 14),
-        _SectionHeader(title: 'Apps & Local Backup'),
-        Card(
-          elevation: 0,
-          color: cardColor,
-          shape: cardShape,
-          child: Column(
-            children: [
-              ListTile(
-                leading: const Icon(Icons.notifications_off_outlined),
-                title: Text('Muted apps (${_settings.ignoredPackages.length})'),
-                subtitle: Text(
-                  _settings.ignoredPackages.isEmpty
-                      ? 'No apps muted'
-                      : 'View hidden notifications or unmute apps',
-                ),
-                trailing: const Icon(Icons.chevron_right_rounded),
-                onTap: _openMutedAppsSheet,
-              ),
-              const Divider(height: 1, indent: 16, endIndent: 16),
-              ListTile(
-                leading: const Icon(Icons.download_rounded),
-                title: const Text('Export local JSON backup'),
-                subtitle:
-                    const Text('Save all archived notifications to device storage'),
-                onTap: _handleExportJson,
-              ),
-              const Divider(height: 1, indent: 16, endIndent: 16),
-              ListTile(
-                leading: const Icon(Icons.upload_file_rounded),
-                title: const Text('Restore from JSON backup'),
-                subtitle:
-                    const Text('Import notifications without creating duplicates'),
-                onTap: _handleImportJson,
-              ),
-            ],
-          ),
-        ),
-      ],
-    );
-  }
-
-  Future<void> _pickFilterDate() async {
-    final now = DateTime.now();
-    final rawFirst = _stats.oldestAt != null
-        ? DateTime.fromMillisecondsSinceEpoch(_stats.oldestAt!)
-        : now.subtract(const Duration(days: 365));
-    final firstDate = rawFirst.isAfter(now) ? now : rawFirst;
-    var initial = _selectedDate ?? now;
-    if (initial.isAfter(now)) initial = now;
-    if (initial.isBefore(firstDate)) initial = firstDate;
-    final picked = await showDatePicker(
-      context: context,
-      initialDate: initial,
-      firstDate: firstDate,
-      lastDate: now,
-    );
-    if (picked == null || !mounted) return;
-    setState(() {
-      _selectedDate = picked;
-      _todayOnly = false;
-    });
-    _loadFeed(reset: true);
-  }
-
-  Future<void> _openMutedAppsSheet() async {
-    final mutedSummaries =
-        await widget.api.getAppSummaries(onlyMuted: true);
-    if (!mounted) return;
-    final summaryByPkg = {
-      for (final item in mutedSummaries) item.packageName: item,
-    };
-
-    await showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      useSafeArea: true,
-      builder: (ctx) {
-        return StatefulBuilder(
-          builder: (ctx, setSheetState) {
-            final muted = _settings.ignoredPackages.toList()..sort();
-            return SafeArea(
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      'Muted Apps & Hidden Notifications',
-                      style: Theme.of(ctx)
-                          .textTheme
-                          .titleMedium
-                          ?.copyWith(fontWeight: FontWeight.w700),
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      'Tap an app to view its hidden notifications or unmute to restore it to Feed and Apps.',
-                      style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
-                            color: Theme.of(ctx).colorScheme.onSurfaceVariant,
-                          ),
-                    ),
-                    const SizedBox(height: 12),
-                    if (muted.isEmpty)
-                      const Padding(
-                        padding: EdgeInsets.symmetric(vertical: 24),
-                        child: Center(
-                          child: Text(
-                            'All apps are currently being archived.',
-                          ),
-                        ),
-                      )
-                    else
-                      Flexible(
-                        child: ListView.builder(
-                          shrinkWrap: true,
-                          itemCount: muted.length,
-                          itemBuilder: (ctx, idx) {
-                            final pkg = muted[idx];
-                            final summary = summaryByPkg[pkg];
-                            final appName = summary?.appName ?? pkg;
-                            final count = summary?.totalCount ?? 0;
-                            return ListTile(
-                              leading: AppIconAvatar(
-                                api: widget.api,
-                                packageName: pkg,
-                                appName: appName,
-                                size: 36,
-                              ),
-                              title: Text(
-                                appName,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                              subtitle: Text(
-                                '$count hidden notifications',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                              onTap: () {
-                                Navigator.of(ctx).pop();
-                                _openMutedNotificationsSheet(pkg, appName);
-                              },
-                              trailing: TextButton(
-                                onPressed: () async {
-                                  final updated = await widget.api.updateSettings(
-                                    togglePackageName: pkg,
-                                    toggleIgnored: false,
-                                  );
-                                  if (!mounted) return;
-                                  setState(() => _settings = updated);
-                                  setSheetState(() {});
-                                  await _refreshAll();
-                                },
-                                child: const Text('Unmute'),
-                              ),
-                            );
-                          },
-                        ),
-                      ),
-                  ],
-                ),
-              ),
-            );
+        _buildSearchBar(
+          cs: cs,
+          isDark: isDark,
+          controller:
+              _showAppsView ? _appsSearchController : _searchController,
+          focusNode:
+              _showAppsView ? _appsSearchFocusNode : _feedSearchFocusNode,
+          hintText:
+              _showAppsView ? 'Search apps...' : 'Search notifications...',
+          hasText: _showAppsView
+              ? _appsSearchQuery.isNotEmpty
+              : _filters.query.isNotEmpty,
+          onSubmitted: _showAppsView
+              ? null
+              : (v) => _onSearchChanged(v, immediate: true),
+          onChanged: _showAppsView
+              ? _onAppsSearchChanged
+              : (v) => _onSearchChanged(v),
+          onClear: () {
+            if (_showAppsView) {
+              _appsSearchController.clear();
+              _onAppsSearchChanged('');
+            } else {
+              _searchController.clear();
+              _onSearchChanged('', immediate: true);
+            }
           },
-        );
-      },
+        ),
+        _buildFeedChipsBar(cs),
+        if (!_showAppsView && _filters.hasAnyFilter)
+          _buildActiveFilterSummaryBar(theme, cs),
+        Expanded(
+          child: _showAppsView
+              ? _buildMergedAppsView(isDark, cs)
+              : _buildFeedTimelineView(theme, highlightTerms),
+        ),
+      ],
     );
   }
 
-  Future<void> _openMutedNotificationsSheet(
-    String packageName,
-    String appName,
-  ) async {
-    await showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      useSafeArea: true,
-      builder: (_) => _MutedAppNotificationsSheet(
-        api: widget.api,
-        packageName: packageName,
-        appName: appName,
-        onOpenDetail: _openDetailSheet,
-        onUnmute: () => _togglePackageIgnored(packageName, appName),
-        onChanged: _refreshAll,
+  Widget _buildSearchBar({
+    required ColorScheme cs,
+    required bool isDark,
+    required TextEditingController controller,
+    FocusNode? focusNode,
+    required String hintText,
+    required bool hasText,
+    required ValueChanged<String> onChanged,
+    ValueChanged<String>? onSubmitted,
+    required VoidCallback onClear,
+  }) {
+    final fieldFill = cs.surfaceContainerHighest;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: fieldFill,
+          borderRadius: BorderRadius.circular(24),
+          border: Border.all(
+            color: cs.outlineVariant.withValues(alpha: isDark ? 0.75 : 0.85),
+            width: 0.85,
+          ),
+        ),
+        child: TextField(
+          controller: controller,
+          focusNode: focusNode,
+          style: TextStyle(color: cs.onSurface, fontSize: 14.5),
+          textInputAction: TextInputAction.search,
+          onSubmitted: onSubmitted,
+          onChanged: onChanged,
+          decoration: InputDecoration(
+            hintText: hintText,
+            hintStyle: TextStyle(color: cs.onSurfaceVariant, fontSize: 14.5),
+            prefixIcon: Icon(
+              Icons.search_rounded,
+              color: hasText ? cs.primary : cs.onSurfaceVariant,
+              size: 21,
+            ),
+            suffixIcon: hasText
+                ? IconButton(
+                    tooltip: 'Clear search',
+                    icon: Icon(
+                      Icons.close_rounded,
+                      size: 20,
+                      color: cs.onSurfaceVariant,
+                    ),
+                    onPressed: onClear,
+                  )
+                : null,
+            border: InputBorder.none,
+            enabledBorder: InputBorder.none,
+            focusedBorder: InputBorder.none,
+            isDense: true,
+            contentPadding:
+                const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+          ),
+        ),
       ),
     );
   }
 
-  Future<void> _handleExportJson() async {
-    try {
-      final res = await widget.api.exportJson();
-      if (!mounted) return;
-      if (res.exported) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Exported ${res.count} notifications to JSON')),
-        );
-      }
-    } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Export failed: $e')),
+  TextStyle _chipLabelStyle(ColorScheme cs, bool selected) => TextStyle(
+        fontSize: 13,
+        fontWeight: FontWeight.w600,
+        color: selected ? Colors.white : cs.onSurface,
       );
+
+  Widget _buildFeedChipsBar(ColorScheme cs) {
+    final selectedPkgs = _filters.selectedPackages;
+    final hasSinglePkg = selectedPkgs.length == 1;
+    final appLabel = selectedPkgs.isEmpty
+        ? null
+        : (hasSinglePkg
+            ? _appNameForPackage(selectedPkgs.first)
+            : '${selectedPkgs.length} apps');
+
+    final isCalls = !_showAppsView && _filters.filterMode == 'calls';
+    final isToday = !_showAppsView && _filters.timePreset == 'today';
+    final isDateFilterActive = !_showAppsView &&
+        ((_filters.timePreset == 'custom' && _filters.customRange != null) ||
+            _filters.timePreset == '7d' ||
+            _filters.timePreset == '30d');
+
+    String dateChipLabel() {
+      if (_filters.timePreset == '7d') return 'Last 7 days';
+      if (_filters.timePreset == '30d') return 'Last 30 days';
+      final range = _filters.customRange!;
+      if (range.start == range.end) {
+        return formatDayHeader(range.start.millisecondsSinceEpoch);
+      }
+      return '${formatDayHeader(range.start.millisecondsSinceEpoch)} – ${formatDayHeader(range.end.millisecondsSinceEpoch)}';
     }
+
+    return SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+      child: Row(
+        children: [
+          ChoiceChip(
+            label: const Text('All'),
+            labelStyle: _chipLabelStyle(cs, _isAllSelected),
+            selected: _isAllSelected,
+            onSelected: (_) {
+              setState(() {
+                _showAppsView = false;
+                _filters = _filters.copyWith(
+                  filterMode: 'all',
+                  selectedPackages: {},
+                  starredOnly: false,
+                  timePreset: 'any',
+                  clearCustomRange: true,
+                  sortOrder: 'newest',
+                );
+              });
+              _loadFeed(reset: true);
+            },
+          ),
+          const SizedBox(width: 8),
+          ChoiceChip(
+            label: Text('Apps (${_appSummaries.length})'),
+            labelStyle: _chipLabelStyle(cs, _showAppsView),
+            selected: _showAppsView,
+            onSelected: (val) {
+              if (!val) _appsSearchController.clear();
+              setState(() {
+                _showAppsView = val;
+                if (!val) _appsSearchQuery = '';
+              });
+              if (val) {
+                _loadApps();
+              } else {
+                _loadFeed(reset: true);
+              }
+            },
+          ),
+          if (appLabel != null) ...[
+            const SizedBox(width: 8),
+            InputChip(
+              label: Text(appLabel),
+              labelStyle: _chipLabelStyle(cs, true),
+              selected: true,
+              deleteIconColor: Colors.white,
+              onPressed: () {
+                setState(() => _showAppsView = true);
+                _loadApps();
+              },
+              onDeleted: () {
+                setState(
+                  () => _filters = _filters.copyWith(selectedPackages: {}),
+                );
+                _loadFeed(reset: true);
+              },
+            ),
+          ],
+          const SizedBox(width: 8),
+          ChoiceChip(
+            label: const Text('Calls'),
+            labelStyle: _chipLabelStyle(cs, isCalls),
+            selected: isCalls,
+            onSelected: (val) {
+              setState(() {
+                _showAppsView = false;
+                _filters = _filters.copyWith(
+                  filterMode: val ? 'calls' : 'all',
+                );
+              });
+              _loadFeed(reset: true);
+            },
+          ),
+          const SizedBox(width: 8),
+          FilterChip(
+            label: const Text('Today'),
+            labelStyle: _chipLabelStyle(cs, isToday),
+            selected: isToday,
+            onSelected: (val) {
+              setState(() {
+                _showAppsView = false;
+                _filters = _filters.copyWith(
+                  timePreset: val ? 'today' : 'any',
+                  clearCustomRange: true,
+                );
+              });
+              _loadFeed(reset: true);
+            },
+          ),
+          const SizedBox(width: 8),
+          if (isDateFilterActive)
+            InputChip(
+              avatar: const Icon(
+                Icons.calendar_today_rounded,
+                size: 15,
+                color: Colors.white,
+              ),
+              label: Text(dateChipLabel()),
+              labelStyle: _chipLabelStyle(cs, true),
+              selected: true,
+              deleteIconColor: Colors.white,
+              onPressed: _pickFilterDate,
+              onDeleted: () {
+                setState(() {
+                  _filters = _filters.copyWith(
+                    timePreset: 'any',
+                    clearCustomRange: true,
+                  );
+                });
+                _loadFeed(reset: true);
+              },
+            )
+          else
+            ActionChip(
+              avatar: Icon(
+                Icons.calendar_today_rounded,
+                size: 15,
+                color: cs.onSurfaceVariant,
+              ),
+              label: const Text('Date'),
+              labelStyle: _chipLabelStyle(cs, false),
+              onPressed: _pickFilterDate,
+            ),
+        ],
+      ),
+    );
   }
 
-  Future<void> _handleImportJson() async {
-    try {
-      final res = await widget.api.importJson();
-      if (!mounted || res.cancelled) return;
-      await _refreshAll();
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            'Restored ${res.imported} notifications (${res.skipped} skipped)',
+  Widget _buildActiveFilterSummaryBar(ThemeData theme, ColorScheme cs) {
+    final badges = <Widget>[];
+    if (_filters.filterMode == 'deleted') {
+      badges.add(_MiniActiveTag(
+        label: 'Deleted',
+        onRemove: () {
+          setState(
+            () => _filters = _filters.copyWith(filterMode: 'all'),
+          );
+          _loadFeed(reset: true);
+        },
+      ));
+    }
+    if (_filters.starredOnly) {
+      badges.add(_MiniActiveTag(
+        label: 'Starred',
+        onRemove: () {
+          setState(
+            () => _filters = _filters.copyWith(starredOnly: false),
+          );
+          _loadFeed(reset: true);
+        },
+      ));
+    }
+    if (_filters.sortOrder == 'oldest') {
+      badges.add(_MiniActiveTag(
+        label: 'Oldest first',
+        onRemove: () {
+          setState(
+            () => _filters = _filters.copyWith(sortOrder: 'newest'),
+          );
+          _loadFeed(reset: true);
+        },
+      ));
+    }
+    if (_filters.timePreset == '7d' || _filters.timePreset == '30d') {
+      badges.add(_MiniActiveTag(
+        label: _filters.timePreset == '7d' ? 'Last 7 days' : 'Last 30 days',
+        onRemove: () {
+          setState(
+            () => _filters = _filters.copyWith(timePreset: 'any'),
+          );
+          _loadFeed(reset: true);
+        },
+      ));
+    }
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 2, 14, 4),
+      child: Row(
+        children: [
+          Text(
+            _loadingFeed
+                ? 'Searching...'
+                : '$_matchingCount ${_matchingCount == 1 ? "result" : "results"}',
+            style: theme.textTheme.labelMedium?.copyWith(
+              color: cs.primary,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: [
+                  for (final b in badges) ...[b, const SizedBox(width: 6)],
+                ],
+              ),
+            ),
+          ),
+          TextButton(
+            style: TextButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+            ),
+            onPressed: _resetFeedFilters,
+            child: const Text('Reset'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildMergedAppsView(bool isDark, ColorScheme cs) {
+    final filtered = _filteredAppSummaries;
+    final cardColor = isDark ? const Color(0xFF161A26) : Colors.white;
+    if (filtered.isEmpty) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                padding: const EdgeInsets.all(18),
+                decoration: BoxDecoration(
+                  color: cs.primaryContainer.withValues(alpha: 0.45),
+                  shape: BoxShape.circle,
+                ),
+                child: Icon(
+                  Icons.apps_rounded,
+                  size: 36,
+                  color: cs.primary,
+                ),
+              ),
+              const SizedBox(height: 14),
+              Text(
+                _appSummaries.isEmpty
+                    ? 'Apps that send notifications will appear here.'
+                    : 'No matching apps found.',
+                style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                      color: cs.onSurfaceVariant,
+                    ),
+                textAlign: TextAlign.center,
+              ),
+            ],
           ),
         ),
       );
-    } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Restore failed: $e')),
-      );
     }
+
+    return RefreshIndicator(
+      onRefresh: _loadApps,
+      child: ListView.builder(
+        key: const PageStorageKey<String>('apps_list'),
+        padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+        itemCount: filtered.length,
+        itemBuilder: (context, index) {
+          final app = filtered[index];
+          final selected = _filters.selectedPackages.contains(app.packageName);
+          return Container(
+            margin: const EdgeInsets.only(bottom: 10),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(20),
+              boxShadow: isDark
+                  ? null
+                  : [
+                      BoxShadow(
+                        color: const Color(0xFF0F172A).withValues(alpha: 0.04),
+                        blurRadius: 20,
+                        spreadRadius: -4,
+                        offset: const Offset(0, 6),
+                      ),
+                    ],
+            ),
+            child: Material(
+              color: selected
+                  ? cs.primaryContainer.withValues(alpha: 0.35)
+                  : cardColor,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(20),
+                side: BorderSide(
+                  color: selected
+                      ? cs.primary
+                      : cs.outlineVariant.withValues(alpha: isDark ? 0.85 : 0.9),
+                  width: 0.85,
+                ),
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: ListTile(
+                contentPadding: const EdgeInsets.fromLTRB(14, 6, 8, 6),
+                leading: AppIconAvatar(
+                  api: widget.api,
+                  packageName: app.packageName,
+                  appName: app.appName,
+                  size: 42,
+                ),
+                title: Text(
+                  app.appName,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontWeight: FontWeight.w700,
+                    color: cs.onSurface,
+                  ),
+                ),
+                subtitle: Text(
+                  '${app.totalCount} saved • Last ${formatRelativeOrTime(app.latestAt)}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(color: cs.onSurfaceVariant),
+                ),
+                trailing: IconButton(
+                  tooltip: 'Mute app',
+                  icon: Icon(
+                    Icons.notifications_off_outlined,
+                    color: cs.onSurfaceVariant,
+                  ),
+                  onPressed: () => _togglePackageIgnored(
+                    app.packageName,
+                    app.appName,
+                  ),
+                ),
+                onTap: () => _selectAppFromFilter(app),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _buildFeedTimelineView(
+    ThemeData theme,
+    List<String> highlightTerms,
+  ) {
+    return RefreshIndicator(
+      onRefresh: _refreshAll,
+      child: _loadingFeed
+          ? const Center(child: CircularProgressIndicator())
+          : _notifications.isEmpty
+              ? ListView(
+                  children: [
+                    SizedBox(
+                      height: MediaQuery.of(context).size.height * 0.45,
+                      child: Center(
+                        child: Padding(
+                          padding: const EdgeInsets.all(24),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.inbox_rounded,
+                                size: 54,
+                                color: theme.colorScheme.outline,
+                              ),
+                              const SizedBox(height: 12),
+                              Text(
+                                _status.notificationAccessGranted
+                                    ? (_filters.hasAnyFilter
+                                        ? 'No matching notifications'
+                                        : 'No notifications recorded yet')
+                                    : 'Enable Notification Access to begin',
+                                style: theme.textTheme.titleMedium,
+                                textAlign: TextAlign.center,
+                              ),
+                              const SizedBox(height: 6),
+                              Text(
+                                _status.notificationAccessGranted
+                                    ? (_filters.hasAnyFilter
+                                        ? 'Try adjusting keywords or clearing filters.'
+                                        : 'Incoming notifications are saved locally even when you close NotiStar.')
+                                    : 'Tap "Grant Access" above and enable NotiStar in Android settings.',
+                                style: theme.textTheme.bodySmall?.copyWith(
+                                  color: theme.colorScheme.onSurfaceVariant,
+                                ),
+                                textAlign: TextAlign.center,
+                              ),
+                              if (_filters.hasAnyFilter) ...[
+                                const SizedBox(height: 14),
+                                FilledButton.tonal(
+                                  onPressed: _resetFeedFilters,
+                                  child: const Text('Clear filters'),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                )
+              : ListView.builder(
+                  key: const PageStorageKey<String>('feed_list'),
+                  controller: _feedScrollController,
+                  padding: const EdgeInsets.only(bottom: 24),
+                  itemCount: _notifications.length + (_loadingMore ? 1 : 0),
+                  itemBuilder: (context, index) {
+                    if (index >= _notifications.length) {
+                      return const Padding(
+                        padding: EdgeInsets.all(16),
+                        child: Center(child: CircularProgressIndicator()),
+                      );
+                    }
+                    final record = _notifications[index];
+                    final showHeader = index == 0 ||
+                        !isSameCalendarDay(
+                          _notifications[index - 1].capturedAt,
+                          record.capturedAt,
+                        );
+
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        if (showHeader)
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(18, 12, 16, 4),
+                            child: Text(
+                              formatDayHeader(record.capturedAt),
+                              style: theme.textTheme.titleSmall?.copyWith(
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ),
+                        NotificationTile(
+                          api: widget.api,
+                          record: record,
+                          highlightTerms: highlightTerms,
+                          onTap: () => _openDetailSheet(record),
+                          onToggleStar: () => _toggleStar(record),
+                          onLongPress: () => _copyRecord(record),
+                        ),
+                      ],
+                    );
+                  },
+                ),
+    );
+  }
+}
+
+class _MiniActiveTag extends StatelessWidget {
+  const _MiniActiveTag({required this.label, required this.onRemove});
+
+  final String label;
+  final VoidCallback onRemove;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return Container(
+      padding: const EdgeInsets.fromLTRB(8, 2, 4, 2),
+      decoration: BoxDecoration(
+        color: cs.primaryContainer.withValues(alpha: 0.7),
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            label,
+            style: TextStyle(
+              fontSize: 11,
+              fontWeight: FontWeight.w600,
+              color: cs.onPrimaryContainer,
+            ),
+          ),
+          const SizedBox(width: 2),
+          InkWell(
+            onTap: onRemove,
+            borderRadius: BorderRadius.circular(8),
+            child: Icon(
+              Icons.close_rounded,
+              size: 14,
+              color: cs.onPrimaryContainer,
+            ),
+          ),
+        ],
+      ),
+    );
   }
 }
 
@@ -1681,20 +1402,37 @@ class _StatusPill extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final Color color;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final Color fgColor;
+    final Color bgColor;
+    final Color borderColor;
     final String label;
 
     if (!status.notificationAccessGranted) {
-      color = Colors.red;
+      fgColor = isDark ? Colors.red.shade300 : const Color(0xFFB3261E);
+      bgColor = isDark
+          ? Colors.red.withValues(alpha: 0.16)
+          : const Color(0xFFFDECEC);
+      borderColor = fgColor.withValues(alpha: 0.35);
       label = 'Setup needed';
     } else if (!captureEnabled) {
-      color = Colors.orange;
+      fgColor = isDark ? Colors.orange.shade300 : const Color(0xFFA95800);
+      bgColor = isDark
+          ? Colors.orange.withValues(alpha: 0.16)
+          : const Color(0xFFFFF3E0);
+      borderColor = fgColor.withValues(alpha: 0.35);
       label = 'Paused';
     } else if (status.listenerConnected) {
-      color = Colors.green;
+      fgColor = isDark ? Colors.green.shade300 : const Color(0xFF1E7E45);
+      bgColor = isDark ? const Color(0xFF142A1E) : const Color(0xFFE7F6EC);
+      borderColor = fgColor.withValues(alpha: 0.35);
       label = 'Listening';
     } else {
-      color = Colors.orange;
+      fgColor = isDark ? Colors.orange.shade300 : const Color(0xFFA95800);
+      bgColor = isDark
+          ? Colors.orange.withValues(alpha: 0.16)
+          : const Color(0xFFFFF3E0);
+      borderColor = fgColor.withValues(alpha: 0.35);
       label = 'Rebinding';
     }
 
@@ -1704,23 +1442,23 @@ class _StatusPill extends StatelessWidget {
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
         decoration: BoxDecoration(
-          color: color.withValues(alpha: 0.14),
+          color: bgColor,
           borderRadius: BorderRadius.circular(20),
-          border: Border.all(color: color.withValues(alpha: 0.45)),
+          border: Border.all(color: borderColor),
         ),
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
             Container(
-              width: 8,
-              height: 8,
-              decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+              width: 7,
+              height: 7,
+              decoration: BoxDecoration(color: fgColor, shape: BoxShape.circle),
             ),
             const SizedBox(width: 6),
             Text(
               label,
               style: TextStyle(
-                color: color,
+                color: fgColor,
                 fontSize: 12,
                 fontWeight: FontWeight.w700,
               ),
@@ -1888,361 +1626,6 @@ class _CallLogBanner extends StatelessWidget {
           ),
         ),
       ),
-    );
-  }
-}
-
-class _SectionHeader extends StatelessWidget {
-  const _SectionHeader({required this.title});
-
-  final String title;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(4, 2, 4, 8),
-      child: Text(
-        title.toUpperCase(),
-        style: theme.textTheme.labelSmall?.copyWith(
-          color: theme.colorScheme.primary,
-          fontWeight: FontWeight.w700,
-          letterSpacing: 0.8,
-        ),
-      ),
-    );
-  }
-}
-
-class _StatBox extends StatelessWidget {
-  const _StatBox({required this.label, required this.value});
-
-  final String label;
-  final String value;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final cs = theme.colorScheme;
-    return Expanded(
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
-        decoration: BoxDecoration(
-          color: cs.surfaceContainerHighest.withValues(alpha: 0.45),
-          borderRadius: BorderRadius.circular(12),
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              value,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: theme.textTheme.titleMedium?.copyWith(
-                fontWeight: FontWeight.w700,
-              ),
-            ),
-            const SizedBox(height: 2),
-            Text(
-              label,
-              style: theme.textTheme.labelSmall?.copyWith(
-                color: cs.onSurfaceVariant,
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _MutedAppNotificationsSheet extends StatefulWidget {
-  const _MutedAppNotificationsSheet({
-    required this.api,
-    required this.packageName,
-    required this.appName,
-    required this.onOpenDetail,
-    required this.onUnmute,
-    required this.onChanged,
-  });
-
-  final NotistarApi api;
-  final String packageName;
-  final String appName;
-  final ValueChanged<NotificationRecord> onOpenDetail;
-  final Future<void> Function() onUnmute;
-  final Future<void> Function() onChanged;
-
-  @override
-  State<_MutedAppNotificationsSheet> createState() =>
-      _MutedAppNotificationsSheetState();
-}
-
-class _MutedAppNotificationsSheetState
-    extends State<_MutedAppNotificationsSheet> {
-  List<NotificationRecord> _items = [];
-  bool _loading = true;
-  String _search = '';
-  bool _selectionMode = false;
-  final Set<int> _selectedIds = {};
-
-  @override
-  void initState() {
-    super.initState();
-    _load();
-  }
-
-  Future<void> _load() async {
-    setState(() => _loading = true);
-    final items = await widget.api.getNotifications(
-      limit: 300,
-      packageName: widget.packageName,
-      includeMuted: true,
-    );
-    if (!mounted) return;
-    setState(() {
-      _items = items;
-      _loading = false;
-    });
-  }
-
-  List<NotificationRecord> get _filtered {
-    final q = _search.trim().toLowerCase();
-    if (q.isEmpty) return _items;
-    return _items.where((r) {
-      return r.displayTitle.toLowerCase().contains(q) ||
-          r.displayBody.toLowerCase().contains(q) ||
-          (r.conversationTitle?.toLowerCase().contains(q) ?? false);
-    }).toList();
-  }
-
-  void _toggleSelection(NotificationRecord record) {
-    setState(() {
-      if (_selectedIds.contains(record.id)) {
-        _selectedIds.remove(record.id);
-        if (_selectedIds.isEmpty) _selectionMode = false;
-      } else {
-        _selectedIds.add(record.id);
-      }
-    });
-  }
-
-  void _selectAll() {
-    final visible = _filtered;
-    if (visible.isEmpty) return;
-    setState(() {
-      final all = visible.every((r) => _selectedIds.contains(r.id));
-      if (all) {
-        _selectedIds.clear();
-      } else {
-        _selectedIds
-          ..clear()
-          ..addAll(visible.map((r) => r.id));
-      }
-    });
-  }
-
-  Future<void> _deleteSelected() async {
-    if (_selectedIds.isEmpty) return;
-    final ids = _selectedIds.toList();
-    final confirm = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text('Delete ${ids.length} selected?'),
-        content: const Text(
-          'Selected muted notifications will be permanently deleted.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            style: FilledButton.styleFrom(
-              backgroundColor: Theme.of(ctx).colorScheme.error,
-            ),
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('Delete'),
-          ),
-        ],
-      ),
-    );
-    if (confirm != true || !mounted) return;
-    await widget.api.deleteNotifications(ids);
-    if (!mounted) return;
-    setState(() {
-      _items.removeWhere((r) => _selectedIds.contains(r.id));
-      _selectionMode = false;
-      _selectedIds.clear();
-    });
-    await widget.onChanged();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final visible = _filtered;
-    final cs = Theme.of(context).colorScheme;
-
-    return DraggableScrollableSheet(
-      initialChildSize: 0.78,
-      minChildSize: 0.45,
-      maxChildSize: 0.94,
-      expand: false,
-      builder: (ctx, scrollController) {
-        return Column(
-          children: [
-            const SizedBox(height: 8),
-            Container(
-              width: 36,
-              height: 4,
-              decoration: BoxDecoration(
-                color: cs.outlineVariant,
-                borderRadius: BorderRadius.circular(2),
-              ),
-            ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 12, 12, 8),
-              child: _selectionMode
-                  ? Row(
-                      children: [
-                        IconButton(
-                          onPressed: () => setState(() {
-                            _selectionMode = false;
-                            _selectedIds.clear();
-                          }),
-                          icon: const Icon(Icons.close_rounded),
-                        ),
-                        Expanded(
-                          child: Text(
-                            '${_selectedIds.length} selected',
-                            style: Theme.of(ctx)
-                                .textTheme
-                                .titleMedium
-                                ?.copyWith(fontWeight: FontWeight.w700),
-                          ),
-                        ),
-                        IconButton(
-                          tooltip: 'Select all',
-                          onPressed: _selectAll,
-                          icon: const Icon(Icons.select_all_rounded),
-                        ),
-                        IconButton(
-                          tooltip: 'Delete selected',
-                          onPressed:
-                              _selectedIds.isEmpty ? null : _deleteSelected,
-                          icon: const Icon(Icons.delete_outline_rounded),
-                        ),
-                      ],
-                    )
-                  : Row(
-                      children: [
-                        AppIconAvatar(
-                          api: widget.api,
-                          packageName: widget.packageName,
-                          appName: widget.appName,
-                          size: 38,
-                        ),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                '${widget.appName} (Muted)',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: Theme.of(ctx)
-                                    .textTheme
-                                    .titleMedium
-                                    ?.copyWith(fontWeight: FontWeight.w700),
-                              ),
-                              Text(
-                                '${_items.length} saved • Hidden from Feed & Apps',
-                                style: Theme.of(ctx).textTheme.bodySmall,
-                              ),
-                            ],
-                          ),
-                        ),
-                        IconButton(
-                          tooltip: 'Select to delete',
-                          onPressed: _items.isEmpty
-                              ? null
-                              : () => setState(() => _selectionMode = true),
-                          icon: const Icon(Icons.checklist_rounded),
-                        ),
-                        TextButton(
-                          onPressed: () async {
-                            Navigator.of(ctx).pop();
-                            await widget.onUnmute();
-                          },
-                          child: const Text('Unmute'),
-                        ),
-                      ],
-                    ),
-            ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-              child: TextField(
-                onChanged: (v) => setState(() => _search = v),
-                decoration: InputDecoration(
-                  hintText: 'Search in ${widget.appName}...',
-                  prefixIcon: const Icon(Icons.search_rounded),
-                  isDense: true,
-                  filled: true,
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(14),
-                    borderSide: BorderSide.none,
-                  ),
-                ),
-              ),
-            ),
-            const Divider(height: 1),
-            Expanded(
-              child: _loading
-                  ? const Center(child: CircularProgressIndicator())
-                  : visible.isEmpty
-                      ? const Center(
-                          child: Text('No saved notifications for this app'),
-                        )
-                      : ListView.builder(
-                          controller: scrollController,
-                          padding: const EdgeInsets.symmetric(vertical: 8),
-                          itemCount: visible.length,
-                          itemBuilder: (ctx, idx) {
-                            final record = visible[idx];
-                            return NotificationTile(
-                              api: widget.api,
-                              record: record,
-                              selectionMode: _selectionMode,
-                              isSelected: _selectedIds.contains(record.id),
-                              onTap: () => _selectionMode
-                                  ? _toggleSelection(record)
-                                  : widget.onOpenDetail(record),
-                              onToggleStar: () async {
-                                await widget.api
-                                    .setStarred(record.id, !record.isStarred);
-                                await _load();
-                                await widget.onChanged();
-                              },
-                              onLongPress: () {
-                                if (_selectionMode) {
-                                  _toggleSelection(record);
-                                } else {
-                                  setState(() {
-                                    _selectionMode = true;
-                                    _selectedIds
-                                      ..clear()
-                                      ..add(record.id);
-                                  });
-                                }
-                              },
-                            );
-                          },
-                        ),
-            ),
-          ],
-        );
-      },
     );
   }
 }

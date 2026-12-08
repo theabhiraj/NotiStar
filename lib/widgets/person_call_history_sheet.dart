@@ -207,8 +207,10 @@ class _PersonCallHistorySheetState extends State<PersonCallHistorySheet> {
                                   style: theme.textTheme.bodyMedium?.copyWith(
                                     fontWeight: FontWeight.w600,
                                     color: call.isMissedOrUnansweredCall
-                                        ? Colors.red.shade400
-                                        : null,
+                                        ? (theme.brightness == Brightness.dark
+                                            ? Colors.red.shade300
+                                            : const Color(0xFFB3261E))
+                                        : cs.onSurface,
                                   ),
                                 ),
                                 subtitle: Text(
@@ -222,7 +224,10 @@ class _PersonCallHistorySheetState extends State<PersonCallHistorySheet> {
                                         formatDurationMs(call.callDurationMs!),
                                         style: theme.textTheme.labelMedium
                                             ?.copyWith(
-                                          color: Colors.green.shade400,
+                                          color: theme.brightness ==
+                                                  Brightness.dark
+                                              ? Colors.green.shade300
+                                              : const Color(0xFF1E7E45),
                                           fontWeight: FontWeight.w700,
                                         ),
                                       )
