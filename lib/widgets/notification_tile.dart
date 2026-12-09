@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../models/notification_models.dart';
 import '../services/notistar_bridge.dart';
+import '../theme/notistar_theme.dart';
 import '../utils/formatters.dart';
 import '../utils/search_matcher.dart';
 import 'app_icon_avatar.dart';
@@ -26,6 +27,8 @@ class NotificationTile extends StatelessWidget {
   final List<String> highlightTerms;
   final EdgeInsetsGeometry? margin;
 
+  static const _tabular = [FontFeature.tabularFigures()];
+
   bool _isGenericDeletedPlaceholder(String body) {
     final lower = body.trim().toLowerCase();
     return lower == 'this message was deleted' ||
@@ -35,15 +38,20 @@ class NotificationTile extends StatelessWidget {
         lower == 'message has been deleted';
   }
 
+  String? _cleanChannelPill() {
+    final ch = record.channelId?.trim();
+    if (ch == null || ch.isEmpty || ch.startsWith('call_')) return null;
+    if (ch.length > 26 || ch.contains('|')) return null;
+    return ch;
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final cs = theme.colorScheme;
+    final ns = context.nsColors;
     final body = record.displayBody;
-    final isDark = theme.brightness == Brightness.dark;
-    final highlightBg =
-        cs.primaryContainer.withValues(alpha: isDark ? 0.85 : 0.95);
-    final highlightFg = cs.onPrimaryContainer;
+    final highlightBg = ns.accentPrimarySoft;
+    final highlightFg = ns.isDark ? ns.inkPrimary : ns.accentPrimary;
 
     final hasRecoveredDelete = record.isDeletedNotice &&
         record.deletedOriginalText != null &&
@@ -51,32 +59,24 @@ class NotificationTile extends StatelessWidget {
     final showBody =
         body.isNotEmpty && !(hasRecoveredDelete && _isGenericDeletedPlaceholder(body));
 
-    final cardBg = cs.surface;
-    final borderColor = record.isStarred
-        ? Colors.amber.withValues(alpha: 0.72)
-        : cs.outlineVariant.withValues(alpha: isDark ? 0.85 : 0.9);
+    final cardFill = record.isStarred
+        ? (ns.isDark
+            ? Color.alphaBlend(const Color(0x14F59E0B), ns.surfaceCard)
+            : Color.alphaBlend(
+                ns.amberBg.withValues(alpha: 0.45),
+                ns.surfaceCard,
+              ))
+        : ns.surfaceCard;
 
-    final statusBadge = _resolveStatusBadge(cs, isDark);
+    final statusBadge = _resolveStatusBadge(ns);
+    final channelPill = _cleanChannelPill();
 
     return Container(
-      margin: margin ?? const EdgeInsets.symmetric(horizontal: 16, vertical: 5),
-      decoration: BoxDecoration(
-        color: cardBg,
-        borderRadius: BorderRadius.circular(20),
-        border: Border.all(
-          width: record.isStarred ? 1.1 : 0.85,
-          color: borderColor,
-        ),
-        boxShadow: isDark
-            ? null
-            : [
-                BoxShadow(
-                  color: const Color(0xFF0F172A).withValues(alpha: 0.04),
-                  blurRadius: 20,
-                  spreadRadius: -4,
-                  offset: const Offset(0, 6),
-                ),
-              ],
+      margin: margin ?? const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+      decoration: ns.cardDecoration(
+        radius: 20,
+        starred: record.isStarred,
+        fillColor: cardFill,
       ),
       child: Material(
         color: Colors.transparent,
@@ -86,7 +86,7 @@ class NotificationTile extends StatelessWidget {
           onTap: onTap,
           onLongPress: onLongPress,
           child: Padding(
-            padding: const EdgeInsets.fromLTRB(15, 13, 12, 13),
+            padding: const EdgeInsets.fromLTRB(16, 14, 14, 14),
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
@@ -109,9 +109,12 @@ class NotificationTile extends StatelessWidget {
                             width: 11,
                             height: 11,
                             decoration: BoxDecoration(
-                              color: Colors.redAccent,
+                              color: ns.redInk,
                               shape: BoxShape.circle,
-                              border: Border.all(color: cardBg, width: 1.5),
+                              border: Border.all(
+                                color: ns.surfaceElevated,
+                                width: 1.5,
+                              ),
                             ),
                           ),
                         ),
@@ -133,55 +136,38 @@ class NotificationTile extends StatelessWidget {
                                     record.appName,
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
-                                    style:
-                                        theme.textTheme.labelMedium?.copyWith(
+                                    style: TextStyle(
+                                      fontSize: 12.5,
                                       fontWeight: FontWeight.w700,
-                                      color: cs.onSurface,
+                                      color: ns.inkSecondary,
                                     ),
                                   ),
                                 ),
-                                if (statusBadge != null) ...[
-                                  const SizedBox(width: 6),
-                                  statusBadge,
-                                ],
+                                Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 5,
+                                  ),
+                                  child: Text(
+                                    '•',
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      color: ns.inkTertiary,
+                                    ),
+                                  ),
+                                ),
+                                Text(
+                                  formatRelativeOrTime(record.capturedAt),
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    color: ns.inkSecondary,
+                                    fontWeight: FontWeight.w500,
+                                    fontFeatures: _tabular,
+                                  ),
+                                ),
                               ],
                             ),
                           ),
-                          const SizedBox(width: 8),
-                          Text(
-                            formatRelativeOrTime(record.capturedAt),
-                            style: theme.textTheme.labelSmall?.copyWith(
-                              color: cs.onSurfaceVariant,
-                              fontWeight: FontWeight.w500,
-                            ),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 2),
-                      Row(
-                        crossAxisAlignment: CrossAxisAlignment.center,
-                        children: [
-                          Expanded(
-                            child: buildHighlightedText(
-                              record.conversationTitle != null &&
-                                      record.conversationTitle!.isNotEmpty &&
-                                      record.conversationTitle !=
-                                          record.displayTitle
-                                  ? '${record.conversationTitle} • ${record.displayTitle}'
-                                  : record.displayTitle,
-                              highlightTerms,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: theme.textTheme.titleSmall?.copyWith(
-                                fontSize: 15,
-                                fontWeight: FontWeight.w700,
-                                letterSpacing: -0.2,
-                                height: 1.25,
-                              ),
-                              highlightBg: highlightBg,
-                              highlightFg: highlightFg,
-                            ),
-                          ),
+                          const SizedBox(width: 6),
                           IconButton(
                             onPressed: onToggleStar,
                             tooltip: record.isStarred ? 'Unstar' : 'Star',
@@ -195,24 +181,48 @@ class NotificationTile extends StatelessWidget {
                               record.isStarred
                                   ? Icons.star_rounded
                                   : Icons.star_outline_rounded,
-                              size: 20,
+                              size: 19,
                               color: record.isStarred
-                                  ? Colors.amber.shade600
-                                  : cs.onSurfaceVariant.withValues(alpha: 0.75),
+                                  ? ns.amberInk
+                                  : ns.inkTertiary,
                             ),
                           ),
+                          if (statusBadge != null) ...[
+                            const SizedBox(width: 4),
+                            statusBadge,
+                          ],
                         ],
                       ),
+                      const SizedBox(height: 3),
+                      buildHighlightedText(
+                        record.conversationTitle != null &&
+                                record.conversationTitle!.isNotEmpty &&
+                                record.conversationTitle != record.displayTitle
+                            ? '${record.conversationTitle} • ${record.displayTitle}'
+                            : record.displayTitle,
+                        highlightTerms,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.titleSmall?.copyWith(
+                          fontSize: 15,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: -0.1,
+                          color: ns.inkPrimary,
+                          height: 1.3,
+                        ),
+                        highlightBg: highlightBg,
+                        highlightFg: highlightFg,
+                      ),
                       if (showBody) ...[
-                        const SizedBox(height: 1),
+                        const SizedBox(height: 3),
                         buildHighlightedText(
                           body,
                           highlightTerms,
                           maxLines: 2,
                           overflow: TextOverflow.ellipsis,
                           style: theme.textTheme.bodyMedium?.copyWith(
-                            color: cs.onSurfaceVariant,
-                            fontSize: 13.5,
+                            color: ns.inkSecondary,
+                            fontSize: 14,
                             height: 1.42,
                           ),
                           highlightBg: highlightBg,
@@ -220,46 +230,40 @@ class NotificationTile extends StatelessWidget {
                         ),
                       ],
                       if (hasRecoveredDelete) ...[
-                        const SizedBox(height: 7),
+                        const SizedBox(height: 8),
                         Container(
                           width: double.infinity,
                           padding: const EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 7,
+                            horizontal: 12,
+                            vertical: 9,
                           ),
                           decoration: BoxDecoration(
-                            color: isDark
-                                ? const Color(0xFF2B161A)
-                                : const Color(0xFFFFF3F2),
-                            borderRadius: BorderRadius.circular(11),
-                            border: Border.all(
-                              color: Colors.redAccent.withValues(
-                                alpha: isDark ? 0.45 : 0.25,
-                              ),
-                            ),
+                            color: ns.redBg,
+                            borderRadius: BorderRadius.circular(14),
+                            border: Border.all(color: ns.redBorder),
                           ),
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               Text(
                                 'Original deleted message:',
-                                style: theme.textTheme.labelSmall?.copyWith(
-                                  color: isDark
-                                      ? Colors.red.shade200
-                                      : const Color(0xFF8C2424),
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  color: ns.redInk,
                                   fontWeight: FontWeight.w700,
                                 ),
                               ),
-                              const SizedBox(height: 2),
+                              const SizedBox(height: 3),
                               buildHighlightedText(
                                 record.deletedOriginalText!.trim(),
                                 highlightTerms,
                                 maxLines: 3,
                                 overflow: TextOverflow.ellipsis,
-                                style: theme.textTheme.bodyMedium?.copyWith(
-                                  color: cs.onSurface,
+                                style: TextStyle(
+                                  color: ns.inkPrimary,
                                   fontSize: 13.5,
-                                  height: 1.32,
+                                  fontWeight: FontWeight.w500,
+                                  height: 1.38,
                                 ),
                                 highlightBg: highlightBg,
                                 highlightFg: highlightFg,
@@ -268,42 +272,70 @@ class NotificationTile extends StatelessWidget {
                           ),
                         ),
                       ],
-                      if (record.callDurationMs != null &&
-                          record.removedAt != null) ...[
-                        const SizedBox(height: 6),
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 8,
-                            vertical: 3,
-                          ),
-                          decoration: BoxDecoration(
-                            color: isDark
-                                ? Colors.green.withValues(alpha: 0.16)
-                                : const Color(0xFFE7F6EC),
-                            borderRadius: BorderRadius.circular(8),
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(
-                                Icons.call_end_rounded,
-                                size: 12,
-                                color: isDark
-                                    ? Colors.green.shade300
-                                    : const Color(0xFF1E7E45),
-                              ),
-                              const SizedBox(width: 4),
-                              Text(
-                                'Ended ${formatTimeHm(record.removedAt!)} • ${formatDurationMs(record.callDurationMs!)}',
-                                style: theme.textTheme.labelSmall?.copyWith(
-                                  color: isDark
-                                      ? Colors.green.shade300
-                                      : const Color(0xFF1E7E45),
-                                  fontWeight: FontWeight.w700,
+                      if ((record.callDurationMs != null &&
+                              record.removedAt != null) ||
+                          channelPill != null) ...[
+                        const SizedBox(height: 8),
+                        Wrap(
+                          spacing: 6,
+                          runSpacing: 6,
+                          children: [
+                            if (record.callDurationMs != null &&
+                                record.removedAt != null)
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 9,
+                                  vertical: 4,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: ns.greenBg,
+                                  borderRadius: BorderRadius.circular(999),
+                                  border: Border.all(color: ns.greenBorder),
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(
+                                      Icons.call_end_rounded,
+                                      size: 12,
+                                      color: ns.greenInk,
+                                    ),
+                                    const SizedBox(width: 4),
+                                    Text(
+                                      'Ended ${formatTimeHm(record.removedAt!)} • ${formatDurationMs(record.callDurationMs!)}',
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        color: ns.greenInk,
+                                        fontWeight: FontWeight.w700,
+                                        fontFeatures: _tabular,
+                                      ),
+                                    ),
+                                  ],
                                 ),
                               ),
-                            ],
-                          ),
+                            if (channelPill != null)
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 9,
+                                  vertical: 4,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: ns.surfaceInput,
+                                  borderRadius: BorderRadius.circular(999),
+                                  border: Border.all(color: ns.borderHairline),
+                                ),
+                                child: Text(
+                                  channelPill,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    color: ns.inkSecondary,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ),
+                          ],
                         ),
                       ],
                     ],
@@ -317,14 +349,12 @@ class NotificationTile extends StatelessWidget {
     );
   }
 
-  Widget? _resolveStatusBadge(ColorScheme cs, bool isDark) {
+  Widget? _resolveStatusBadge(NotiStarColors ns) {
     if (record.isDeletedNotice) {
       return _SmallTag(
         label: 'Deleted',
-        fg: isDark ? Colors.red.shade200 : const Color(0xFFB3261E),
-        bg: isDark
-            ? Colors.redAccent.withValues(alpha: 0.22)
-            : const Color(0xFFFDECEC),
+        fg: Colors.white,
+        bg: ns.isDark ? const Color(0xFFDC2626) : ns.redInk,
       );
     }
     if (record.isCall) {
@@ -335,40 +365,34 @@ class NotificationTile extends StatelessWidget {
         final isWarn = record.channelId == 'call_outgoing_unanswered';
         return _SmallTag(
           label: label,
-          fg: isWarn
-              ? (isDark ? Colors.orange.shade200 : const Color(0xFFA95800))
-              : (isDark ? Colors.red.shade200 : const Color(0xFFB3261E)),
+          fg: isWarn ? ns.amberInk : Colors.white,
           bg: isWarn
-              ? (isDark
-                  ? Colors.orange.withValues(alpha: 0.22)
-                  : const Color(0xFFFFF3E0))
-              : (isDark
-                  ? Colors.redAccent.withValues(alpha: 0.22)
-                  : const Color(0xFFFDECEC)),
+              ? ns.amberBg
+              : (ns.isDark ? const Color(0xFFDC2626) : ns.redInk),
+          border: isWarn ? ns.amberBorder : null,
         );
       }
       return _SmallTag(
         label: 'Call',
-        fg: isDark ? Colors.green.shade200 : const Color(0xFF1E7E45),
-        bg: isDark
-            ? Colors.green.withValues(alpha: 0.20)
-            : const Color(0xFFE7F6EC),
+        fg: ns.greenInk,
+        bg: ns.greenBg,
+        border: ns.greenBorder,
       );
     }
     if (record.isSystemUi) {
       return _SmallTag(
         label: 'System UI',
-        fg: isDark ? cs.secondary : const Color(0xFF3E5066),
-        bg: isDark
-            ? cs.secondaryContainer.withValues(alpha: 0.45)
-            : const Color(0xFFECEEF8),
+        fg: ns.inkSecondary,
+        bg: ns.surfaceInput,
+        border: ns.borderHairline,
       );
     }
     if (record.isOngoing) {
       return _SmallTag(
         label: 'Ongoing',
-        fg: isDark ? const Color(0xFFB0C4DE) : const Color(0xFF475467),
-        bg: isDark ? const Color(0xFF232B3A) : const Color(0xFFEDF0F7),
+        fg: ns.inkSecondary,
+        bg: ns.surfaceInput,
+        border: ns.borderHairline,
       );
     }
     return null;
@@ -380,24 +404,27 @@ class _SmallTag extends StatelessWidget {
     required this.label,
     required this.fg,
     required this.bg,
+    this.border,
   });
 
   final String label;
   final Color fg;
   final Color bg;
+  final Color? border;
 
   @override
   Widget build(BuildContext context) {
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
       decoration: BoxDecoration(
         color: bg,
-        borderRadius: BorderRadius.circular(8),
+        borderRadius: BorderRadius.circular(999),
+        border: border != null ? Border.all(color: border!) : null,
       ),
       child: Text(
         label,
         style: TextStyle(
-          fontSize: 10.5,
+          fontSize: 11,
           fontWeight: FontWeight.w700,
           color: fg,
         ),

@@ -39,6 +39,14 @@ object NotistarEventBus {
         emit(mapOf("type" to "service_status", "listenerConnected" to connected))
     }
 
+    fun emitPermissionsRefresh() {
+        emit(mapOf("type" to "permissions_refresh"))
+    }
+
+    fun emitScreenTimeRefresh() {
+        emit(mapOf("type" to "screen_time_refresh"))
+    }
+
     private fun emit(payload: Map<String, Any?>) {
         val sink = eventSink ?: return
         mainHandler.post {

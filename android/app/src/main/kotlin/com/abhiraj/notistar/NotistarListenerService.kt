@@ -364,6 +364,7 @@ class NotistarListenerService : NotificationListenerService() {
         }
 
         fun requestRebindIfNeeded(context: Context) {
+            if (isServiceConnected) return
             if (!isNotificationAccessGranted(context)) return
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                 try {

@@ -4,6 +4,8 @@ import android.accessibilityservice.AccessibilityService
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.text.TextUtils
 import android.view.accessibility.AccessibilityEvent
@@ -12,10 +14,25 @@ class NotistarAppBlockerService : AccessibilityService() {
 
     private var lastBlockedPkg: String? = null
     private var lastBlockedAt: Long = 0L
+    private var currentForegroundPkg: String? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var monitorScheduled = false
+
+    private val periodicCheckRunnable = object : Runnable {
+        override fun run() {
+            monitorScheduled = false
+            val pkg = currentForegroundPkg ?: return
+            val limitMinutes = NotistarPrefs.getAppScreenGoalMinutes(this@NotistarAppBlockerService)[pkg] ?: 0
+            if (limitMinutes <= 0) return
+            checkAndBlockIfOverLimit(pkg)
+            schedulePeriodicCheck()
+        }
+    }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         isServiceConnected = true
+        NotistarEventBus.emitPermissionsRefresh()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -24,6 +41,19 @@ class NotistarAppBlockerService : AccessibilityService() {
 
         if (pkg == packageName || pkg == "android" || pkg == "com.android.systemui") return
 
+        currentForegroundPkg = pkg
+        val appGoals = NotistarPrefs.getAppScreenGoalMinutes(this)
+        val limitMinutes = appGoals[pkg] ?: 0
+        if (limitMinutes <= 0) {
+            cancelPeriodicCheck()
+            return
+        }
+
+        checkAndBlockIfOverLimit(pkg)
+        schedulePeriodicCheck()
+    }
+
+    private fun checkAndBlockIfOverLimit(pkg: String) {
         val appGoals = NotistarPrefs.getAppScreenGoalMinutes(this)
         val limitMinutes = appGoals[pkg] ?: 0
         if (limitMinutes <= 0) return
@@ -58,12 +88,27 @@ class NotistarAppBlockerService : AccessibilityService() {
         }
     }
 
+    private fun schedulePeriodicCheck() {
+        if (monitorScheduled) return
+        monitorScheduled = true
+        mainHandler.postDelayed(periodicCheckRunnable, 15_000L)
+    }
+
+    private fun cancelPeriodicCheck() {
+        if (!monitorScheduled) return
+        mainHandler.removeCallbacks(periodicCheckRunnable)
+        monitorScheduled = false
+    }
+
     override fun onInterrupt() {
-        // No-op
+        cancelPeriodicCheck()
     }
 
     override fun onDestroy() {
+        cancelPeriodicCheck()
+        mainHandler.removeCallbacksAndMessages(null)
         isServiceConnected = false
+        NotistarEventBus.emitPermissionsRefresh()
         super.onDestroy()
     }
 

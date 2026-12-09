@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 
 import '../models/notification_models.dart';
 import '../services/notistar_bridge.dart';
+import '../theme/notistar_theme.dart';
 import '../utils/formatters.dart';
 import '../utils/search_matcher.dart';
 import '../widgets/app_icon_avatar.dart';
@@ -17,6 +18,7 @@ class SettingsScreen extends StatefulWidget {
     required this.initialStats,
     required this.onOpenDetail,
     required this.onChanged,
+    this.onThemeModeChanged,
   });
 
   final NotistarApi api;
@@ -25,6 +27,7 @@ class SettingsScreen extends StatefulWidget {
   final ArchiveStats initialStats;
   final ValueChanged<NotificationRecord> onOpenDetail;
   final Future<void> Function() onChanged;
+  final ValueChanged<String>? onThemeModeChanged;
 
   @override
   State<SettingsScreen> createState() => _SettingsScreenState();
@@ -93,34 +96,87 @@ class _SettingsScreenState extends State<SettingsScreen> {
       builder: (ctx) {
         return StatefulBuilder(
           builder: (ctx, setSheetState) {
+            final ns = ctx.nsColors;
             final muted = _settings.ignoredPackages.toList()..sort();
+            final hiddenTotal = muted.fold<int>(
+              0,
+              (acc, pkg) => acc + (summaryByPkg[pkg]?.totalCount ?? 0),
+            );
+            final hiddenStarred = muted.fold<int>(
+              0,
+              (acc, pkg) => acc + (summaryByPkg[pkg]?.starredCount ?? 0),
+            );
+
             return SafeArea(
               child: Padding(
-                padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
+                    Center(
+                      child: Container(
+                        width: 36,
+                        height: 4,
+                        decoration: BoxDecoration(
+                          color: ns.borderHighlight,
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 14),
                     Text(
                       'Muted Apps & Hidden Notifications',
-                      style: Theme.of(ctx)
-                          .textTheme
-                          .titleMedium
-                          ?.copyWith(fontWeight: FontWeight.w700),
+                      style: TextStyle(
+                        fontSize: 16.5,
+                        fontWeight: FontWeight.w700,
+                        color: ns.inkPrimary,
+                      ),
                     ),
                     const SizedBox(height: 4),
                     Text(
-                      'Tap an app to view its hidden notifications or unmute to restore it to Feed.',
-                      style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
-                            color: Theme.of(ctx).colorScheme.onSurfaceVariant,
+                      'Hidden notifications stay stored here and are excluded from Feed and main archive stats.',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        color: ns.inkSecondary,
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    Row(
+                      children: [
+                        _StatBox(
+                          label: 'Muted Apps',
+                          value: '${muted.length}',
+                          fill: ns.surfaceInput,
+                        ),
+                        const SizedBox(width: 8),
+                        _StatBox(
+                          label: 'Hidden Total',
+                          value: _formatStatCount(hiddenTotal),
+                          fill: ns.surfaceInput,
+                        ),
+                        const SizedBox(width: 8),
+                        _StatBox(
+                          label: 'Starred',
+                          value: _formatStatCount(hiddenStarred),
+                          fill: ns.surfaceInput,
+                          trailingIcon: Icon(
+                            Icons.star_rounded,
+                            size: 14,
+                            color: ns.amberInk,
                           ),
+                        ),
+                      ],
                     ),
                     const SizedBox(height: 12),
                     if (muted.isEmpty)
-                      const Padding(
-                        padding: EdgeInsets.symmetric(vertical: 24),
+                      Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 20),
                         child: Center(
-                          child: Text('All apps are currently being archived.'),
+                          child: Text(
+                            'All apps are currently being archived.',
+                            style: TextStyle(color: ns.inkSecondary),
+                          ),
                         ),
                       )
                     else
@@ -144,11 +200,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                 appName,
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontWeight: FontWeight.w600,
+                                  color: ns.inkPrimary,
+                                ),
                               ),
                               subtitle: Text(
                                 '$count hidden notifications',
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
+                                style: TextStyle(color: ns.inkSecondary),
                               ),
                               onTap: () {
                                 Navigator.of(ctx).pop();
@@ -206,6 +267,155 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
   }
 
+  Future<void> _openDefaultFeedFilterSheet() async {
+    const options = <({String key, String label, String subtitle})>[
+      (
+        key: 'all',
+        label: 'All',
+        subtitle: 'Show all captured notifications including ongoing alerts',
+      ),
+      (
+        key: 'no_ongoing',
+        label: 'No ongoing',
+        subtitle: 'Hide background ongoing alerts while keeping calls',
+      ),
+      (
+        key: 'apps',
+        label: 'Apps',
+        subtitle: 'Open the Apps directory when Feed opens',
+      ),
+      (
+        key: 'calls',
+        label: 'Calls',
+        subtitle: 'Start Feed filtered to phone and app calls',
+      ),
+      (
+        key: 'today',
+        label: 'Today',
+        subtitle: 'Start Feed filtered to today’s notifications',
+      ),
+    ];
+
+    final current =
+        FeedSearchFilters.normalizeDefaultFilter(_settings.defaultFeedFilter);
+    final orderedOptions = [
+      ...options.where((o) => o.key == current),
+      ...options.where((o) => o.key != current),
+    ];
+
+    final selected = await showModalBottomSheet<String>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (ctx) {
+        final ns = ctx.nsColors;
+        return SafeArea(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(16, 14, 16, 20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Center(
+                  child: Container(
+                    width: 36,
+                    height: 4,
+                    decoration: BoxDecoration(
+                      color: ns.borderHighlight,
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 14),
+                Text(
+                  'Default Feed Filter',
+                  style: TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w700,
+                    color: ns.inkPrimary,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  'The active default is placed first with a dot in Feed and opens on launch.',
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    color: ns.inkSecondary,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                for (final opt in orderedOptions) ...[
+                  Material(
+                    color: current == opt.key
+                        ? ns.accentPrimarySoft
+                        : Colors.transparent,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(14),
+                      side: BorderSide(
+                        color: current == opt.key
+                            ? ns.borderHighlight
+                            : Colors.transparent,
+                      ),
+                    ),
+                    clipBehavior: Clip.antiAlias,
+                    child: ListTile(
+                      contentPadding:
+                          const EdgeInsets.symmetric(horizontal: 10),
+                      title: Row(
+                        children: [
+                          if (current == opt.key)
+                            Container(
+                              width: 6,
+                              height: 6,
+                              margin: const EdgeInsets.only(right: 6),
+                              decoration: BoxDecoration(
+                                color: ns.accentPrimary,
+                                shape: BoxShape.circle,
+                              ),
+                            ),
+                          Text(
+                            opt.label,
+                            style: TextStyle(
+                              fontWeight: FontWeight.w700,
+                              color: current == opt.key
+                                  ? ns.accentPrimary
+                                  : ns.inkPrimary,
+                            ),
+                          ),
+                        ],
+                      ),
+                      subtitle: Text(
+                        opt.subtitle,
+                        style: TextStyle(color: ns.inkSecondary),
+                      ),
+                      trailing: current == opt.key
+                          ? Icon(
+                              Icons.check_circle_rounded,
+                              color: ns.accentPrimary,
+                            )
+                          : Icon(
+                              Icons.radio_button_unchecked_rounded,
+                              color: ns.inkTertiary,
+                            ),
+                      onTap: () => Navigator.of(ctx).pop(opt.key),
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                ],
+              ],
+            ),
+          ),
+        );
+      },
+    );
+
+    if (selected == null || selected == current || !mounted) return;
+    final updated = await widget.api.updateSettings(defaultFeedFilter: selected);
+    if (!mounted) return;
+    setState(() => _settings = updated);
+    await widget.onChanged();
+  }
+
   Future<void> _handleExportJson() async {
     try {
       final res = await widget.api.exportJson();
@@ -244,13 +454,29 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
   }
 
+  Future<void> _setThemeMode(String mode) async {
+    final updated = await widget.api.updateSettings(themeMode: mode);
+    if (!mounted) return;
+    setState(() => _settings = updated);
+    widget.onThemeModeChanged?.call(updated.themeMode);
+  }
+
+  String _formatStatCount(int count) {
+    final raw = count.toString();
+    if (raw.length <= 3) return raw;
+    final buf = StringBuffer();
+    for (var i = 0; i < raw.length; i++) {
+      if (i > 0 && (raw.length - i) % 3 == 0) buf.write(',');
+      buf.write(raw[i]);
+    }
+    return buf.toString();
+  }
+
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final cs = theme.colorScheme;
-    final isDark = theme.brightness == Brightness.dark;
-    final cardColor = cs.surface;
-    final statTileFill = cs.surfaceContainerHighest;
+    final ns = context.nsColors;
+    final currentThemeMode =
+        CaptureSettings.normalizeThemeMode(_settings.themeMode);
 
     Widget buildCard({
       required EdgeInsetsGeometry padding,
@@ -259,25 +485,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
       return Container(
         decoration: BoxDecoration(
           borderRadius: BorderRadius.circular(20),
-          boxShadow: isDark
-              ? null
-              : [
-                  BoxShadow(
-                    color: const Color(0xFF0F172A).withValues(alpha: 0.04),
-                    blurRadius: 20,
-                    spreadRadius: -4,
-                    offset: const Offset(0, 6),
-                  ),
-                ],
+          boxShadow: ns.cardShadow,
         ),
         child: Material(
-          color: cardColor,
+          color: ns.surfaceCard,
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(20),
-            side: BorderSide(
-              color: cs.outlineVariant.withValues(alpha: isDark ? 0.85 : 0.9),
-              width: 0.85,
-            ),
+            side: BorderSide(color: ns.borderHairline, width: 1),
           ),
           clipBehavior: Clip.antiAlias,
           child: Padding(padding: padding, child: child),
@@ -287,13 +501,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text(
+        title: Text(
           'Settings',
-          style: TextStyle(fontWeight: FontWeight.w700),
+          style: TextStyle(
+            fontWeight: FontWeight.w800,
+            fontSize: 22,
+            letterSpacing: -0.4,
+            color: ns.inkPrimary,
+          ),
         ),
       ),
       body: ListView(
-        padding: const EdgeInsets.fromLTRB(16, 10, 16, 32),
+        padding: const EdgeInsets.fromLTRB(16, 10, 16, 36),
         children: [
           buildCard(
             padding: const EdgeInsets.all(16),
@@ -302,36 +521,85 @@ class _SettingsScreenState extends State<SettingsScreen> {
               children: [
                 _CardSectionHeader(
                   icon: Icons.bar_chart_rounded,
-                  title: 'Local Archive Stats',
-                  color: cs.primary,
+                  title: 'LOCAL ARCHIVE STATS',
+                  color: ns.inkSecondary,
                 ),
-                const SizedBox(height: 14),
+                const SizedBox(height: 12),
                 Row(
                   children: [
                     _StatBox(
                       label: 'Total',
-                      value: '${_stats.totalCount}',
-                      fill: statTileFill,
+                      value: _formatStatCount(_stats.totalCount),
+                      fill: ns.surfaceInput,
                     ),
-                    const SizedBox(width: 8),
+                    const SizedBox(width: 10),
                     _StatBox(
                       label: 'Today',
-                      value: '${_stats.todayCount}',
-                      fill: statTileFill,
+                      value: _formatStatCount(_stats.todayCount),
+                      fill: ns.surfaceInput,
                     ),
-                    const SizedBox(width: 8),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
                     _StatBox(
                       label: 'Starred',
-                      value: '${_stats.starredCount}',
-                      fill: statTileFill,
+                      value: _formatStatCount(_stats.starredCount),
+                      fill: ns.surfaceInput,
+                      trailingIcon: Icon(
+                        Icons.star_rounded,
+                        size: 15,
+                        color: ns.amberInk,
+                      ),
                     ),
-                    const SizedBox(width: 8),
+                    const SizedBox(width: 10),
                     _StatBox(
                       label: 'DB Size',
                       value: formatBytes(_stats.dbSizeBytes),
-                      fill: statTileFill,
+                      fill: ns.surfaceInput,
                     ),
                   ],
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 12),
+          buildCard(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                _CardSectionHeader(
+                  icon: Icons.palette_outlined,
+                  title: 'APPEARANCE',
+                  color: ns.inkSecondary,
+                ),
+                const SizedBox(height: 12),
+                Container(
+                  padding: const EdgeInsets.all(4),
+                  decoration: BoxDecoration(
+                    color: ns.surfaceInput,
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(color: ns.borderHairline),
+                  ),
+                  child: Row(
+                    children: [
+                      for (final opt in const [
+                        (key: 'system', label: 'System', icon: Icons.brightness_auto_rounded),
+                        (key: 'light', label: 'Light', icon: Icons.light_mode_rounded),
+                        (key: 'dark', label: 'Dark', icon: Icons.dark_mode_rounded),
+                      ])
+                        Expanded(
+                          child: _ThemeOptionPill(
+                            label: opt.label,
+                            icon: opt.icon,
+                            selected: currentThemeMode == opt.key,
+                            onTap: () => _setThemeMode(opt.key),
+                          ),
+                        ),
+                    ],
+                  ),
                 ),
               ],
             ),
@@ -346,8 +614,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   padding: const EdgeInsets.symmetric(horizontal: 16),
                   child: _CardSectionHeader(
                     icon: Icons.settings_rounded,
-                    title: 'Background & Capture',
-                    color: cs.primary,
+                    title: 'BACKGROUND & CAPTURE',
+                    color: ns.inkSecondary,
                   ),
                 ),
                 const SizedBox(height: 4),
@@ -362,7 +630,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     await widget.onChanged();
                   },
                 ),
-                const Divider(height: 1, indent: 16, endIndent: 16),
+                Divider(height: 1, indent: 16, endIndent: 16, color: ns.borderHairline),
                 SwitchListTile(
                   title: const Text('Keep-alive foreground service'),
                   subtitle: Text(
@@ -397,11 +665,60 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   padding: const EdgeInsets.symmetric(horizontal: 16),
                   child: _CardSectionHeader(
                     icon: Icons.grid_view_rounded,
-                    title: 'Apps & Local Backup',
-                    color: cs.primary,
+                    title: 'APPS & LOCAL BACKUP',
+                    color: ns.inkSecondary,
                   ),
                 ),
                 const SizedBox(height: 4),
+                ListTile(
+                  title: const Text('Default feed filter'),
+                  trailing: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 9,
+                          vertical: 4,
+                        ),
+                        decoration: BoxDecoration(
+                          color: ns.accentPrimarySoft,
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Container(
+                              width: 5,
+                              height: 5,
+                              decoration: BoxDecoration(
+                                color: ns.accentPrimary,
+                                shape: BoxShape.circle,
+                              ),
+                            ),
+                            const SizedBox(width: 5),
+                            Text(
+                              FeedSearchFilters.defaultFilterLabel(
+                                _settings.defaultFeedFilter,
+                              ),
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w700,
+                                color: ns.accentPrimary,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Icon(Icons.chevron_right_rounded, color: ns.inkSecondary),
+                    ],
+                  ),
+                  subtitle: Text(
+                    'Opens Feed on ${FeedSearchFilters.defaultFilterLabel(_settings.defaultFeedFilter)}',
+                  ),
+                  onTap: _openDefaultFeedFilterSheet,
+                ),
+                Divider(height: 1, indent: 16, endIndent: 16, color: ns.borderHairline),
                 ListTile(
                   title:
                       Text('Muted apps (${_settings.ignoredPackages.length})'),
@@ -410,25 +727,25 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         ? 'No apps muted'
                         : 'View hidden notifications or unmute apps',
                   ),
-                  trailing: const Icon(Icons.chevron_right_rounded),
+                  trailing: Icon(Icons.chevron_right_rounded, color: ns.inkSecondary),
                   onTap: _openMutedAppsSheet,
                 ),
-                const Divider(height: 1, indent: 16, endIndent: 16),
+                Divider(height: 1, indent: 16, endIndent: 16, color: ns.borderHairline),
                 ListTile(
                   title: const Text('Export local JSON backup'),
                   subtitle: const Text(
                     'Save all archived notifications to device storage',
                   ),
-                  trailing: const Icon(Icons.download_rounded),
+                  trailing: Icon(Icons.download_rounded, color: ns.inkSecondary),
                   onTap: _handleExportJson,
                 ),
-                const Divider(height: 1, indent: 16, endIndent: 16),
+                Divider(height: 1, indent: 16, endIndent: 16, color: ns.borderHairline),
                 ListTile(
                   title: const Text('Restore from JSON backup'),
                   subtitle: const Text(
                     'Import notifications without creating duplicates',
                   ),
-                  trailing: const Icon(Icons.upload_rounded),
+                  trailing: Icon(Icons.upload_rounded, color: ns.inkSecondary),
                   onTap: _handleImportJson,
                 ),
               ],
@@ -441,22 +758,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 _CardSectionHeader(
-                  icon: Icons.info_rounded,
-                  title: 'About',
-                  color: cs.primary,
+                  icon: Icons.verified_user_outlined,
+                  title: 'ABOUT',
+                  color: ns.inkSecondary,
                 ),
                 const SizedBox(height: 10),
                 Text(
-                  'NotiStar v1.0.0',
-                  style: theme.textTheme.bodyMedium?.copyWith(
+                  'NotiStar v1.0.0 — 100% offline, private on-device archive.',
+                  style: TextStyle(
+                    fontSize: 13.5,
                     fontWeight: FontWeight.w600,
-                  ),
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  '100% offline, private on-device archive.',
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: cs.onSurfaceVariant,
+                    color: ns.inkSecondary,
                   ),
                 ),
               ],
@@ -483,15 +795,67 @@ class _CardSectionHeader extends StatelessWidget {
   Widget build(BuildContext context) {
     return Row(
       children: [
-        Icon(icon, size: 19, color: color),
-        const SizedBox(width: 8),
+        Icon(icon, size: 15, color: color),
+        const SizedBox(width: 7),
         Text(
           title,
-          style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                fontWeight: FontWeight.w700,
-              ),
+          style: TextStyle(
+            fontSize: 11,
+            fontWeight: FontWeight.w700,
+            letterSpacing: 0.8,
+            color: color,
+          ),
         ),
       ],
+    );
+  }
+}
+
+class _ThemeOptionPill extends StatelessWidget {
+  const _ThemeOptionPill({
+    required this.label,
+    required this.icon,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final String label;
+  final IconData icon;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final ns = context.nsColors;
+    return Material(
+      color: selected ? ns.accentPillFill : Colors.transparent,
+      borderRadius: BorderRadius.circular(11),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(11),
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 9, horizontal: 6),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(
+                icon,
+                size: 15,
+                color: selected ? Colors.white : ns.inkSecondary,
+              ),
+              const SizedBox(width: 5),
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w700,
+                  color: selected ? Colors.white : ns.inkPrimary,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 }
@@ -501,39 +865,55 @@ class _StatBox extends StatelessWidget {
     required this.label,
     required this.value,
     required this.fill,
+    this.trailingIcon,
   });
 
   final String label;
   final String value;
   final Color fill;
+  final Widget? trailingIcon;
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final cs = theme.colorScheme;
+    final ns = context.nsColors;
     return Expanded(
       child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 11),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
         decoration: BoxDecoration(
           color: fill,
-          borderRadius: BorderRadius.circular(12),
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: ns.borderHairline, width: 0.85),
         ),
         child: Column(
-          crossAxisAlignment: CrossAxisAlignment.center,
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text(
-              label,
-              style: theme.textTheme.labelSmall?.copyWith(
-                color: cs.onSurfaceVariant,
-              ),
+            Row(
+              children: [
+                Text(
+                  label,
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w600,
+                    color: ns.inkSecondary,
+                  ),
+                ),
+                if (trailingIcon != null) ...[
+                  const Spacer(),
+                  trailingIcon!,
+                ],
+              ],
             ),
             const SizedBox(height: 4),
             Text(
               value,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: theme.textTheme.titleSmall?.copyWith(
+              style: TextStyle(
+                fontSize: 21,
                 fontWeight: FontWeight.w700,
+                letterSpacing: -0.3,
+                color: ns.inkPrimary,
+                fontFeatures: const [FontFeature.tabularFigures()],
               ),
             ),
           ],
@@ -612,8 +992,12 @@ class _MutedAppNotificationsSheetState
   @override
   Widget build(BuildContext context) {
     final visible = _filtered;
-    final cs = Theme.of(context).colorScheme;
+    final ns = context.nsColors;
     final highlightTerms = extractHighlightTerms(_search);
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final todayHidden =
+        _items.where((r) => isSameCalendarDay(nowMs, r.capturedAt)).length;
+    final starredHidden = _items.where((r) => r.isStarred).length;
 
     return DraggableScrollableSheet(
       initialChildSize: 0.78,
@@ -623,13 +1007,13 @@ class _MutedAppNotificationsSheetState
       builder: (ctx, scrollController) {
         return Column(
           children: [
-            const SizedBox(height: 8),
+            const SizedBox(height: 10),
             Container(
               width: 36,
               height: 4,
               decoration: BoxDecoration(
-                color: cs.outlineVariant,
-                borderRadius: BorderRadius.circular(2),
+                color: ns.borderHighlight,
+                borderRadius: BorderRadius.circular(999),
               ),
             ),
             Padding(
@@ -651,14 +1035,18 @@ class _MutedAppNotificationsSheetState
                           '${widget.appName} (Muted)',
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: Theme.of(ctx)
-                              .textTheme
-                              .titleMedium
-                              ?.copyWith(fontWeight: FontWeight.w700),
+                          style: TextStyle(
+                            fontSize: 16,
+                            fontWeight: FontWeight.w700,
+                            color: ns.inkPrimary,
+                          ),
                         ),
                         Text(
                           '${_items.length} saved • Hidden from Feed',
-                          style: Theme.of(ctx).textTheme.bodySmall,
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            color: ns.inkSecondary,
+                          ),
                         ),
                       ],
                     ),
@@ -674,18 +1062,59 @@ class _MutedAppNotificationsSheetState
               ),
             ),
             Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+              child: Row(
+                children: [
+                  _StatBox(
+                    label: 'Total',
+                    value: '${_items.length}',
+                    fill: ns.surfaceInput,
+                  ),
+                  const SizedBox(width: 8),
+                  _StatBox(
+                    label: 'Today',
+                    value: '$todayHidden',
+                    fill: ns.surfaceInput,
+                  ),
+                  const SizedBox(width: 8),
+                  _StatBox(
+                    label: 'Starred',
+                    value: '$starredHidden',
+                    fill: ns.surfaceInput,
+                    trailingIcon: Icon(
+                      Icons.star_rounded,
+                      size: 14,
+                      color: ns.amberInk,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            Padding(
               padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-              child: TextField(
-                onChanged: (v) => setState(() => _search = v),
-                decoration: InputDecoration(
-                  hintText: 'Search in ${widget.appName}...',
-                  prefixIcon: const Icon(Icons.search_rounded),
-                  isDense: true,
-                  filled: true,
-                  fillColor: cs.surfaceContainerHighest,
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(18),
-                    borderSide: BorderSide.none,
+              child: Container(
+                height: 42,
+                decoration: BoxDecoration(
+                  color: ns.surfaceInput,
+                  borderRadius: BorderRadius.circular(999),
+                  border: Border.all(color: ns.borderHairline),
+                ),
+                alignment: Alignment.center,
+                child: TextField(
+                  onChanged: (v) => setState(() => _search = v),
+                  style: TextStyle(fontSize: 14, color: ns.inkPrimary),
+                  decoration: InputDecoration(
+                    hintText: 'Search in ${widget.appName}...',
+                    hintStyle: TextStyle(color: ns.inkTertiary, fontSize: 14),
+                    prefixIcon: Icon(
+                      Icons.search_rounded,
+                      size: 19,
+                      color: ns.inkSecondary,
+                    ),
+                    isDense: true,
+                    border: InputBorder.none,
+                    enabledBorder: InputBorder.none,
+                    focusedBorder: InputBorder.none,
                   ),
                 ),
               ),

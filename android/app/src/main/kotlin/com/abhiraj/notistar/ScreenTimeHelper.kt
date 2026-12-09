@@ -6,6 +6,7 @@ import android.app.usage.UsageStats
 import android.app.usage.UsageStatsManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
@@ -17,6 +18,8 @@ import java.util.Date
 import java.util.Locale
 
 object ScreenTimeHelper {
+
+    const val PACKAGE_LOCK_SCREEN = "__notistar_lock_screen__"
 
     @Volatile
     private var lastSyncAtMs: Long = 0L
@@ -63,8 +66,8 @@ object ScreenTimeHelper {
     fun getTodayPackageUsageMs(context: Context, packageName: String): Long {
         if (!isUsageAccessGranted(context)) return 0L
         val now = System.currentTimeMillis()
-        if ((now - lastSyncAtMs) >= 10_000L) {
-            syncRecentUsageEventsToDb(context, now)
+        if ((now - lastSyncAtMs) >= 2_500L) {
+            syncRecentUsageEventsToDb(context, now, force = false)
         }
         val todayStart = normalizeDayStart(now)
         val sessions = NotificationDatabaseHelper.getInstance(context)
@@ -72,9 +75,84 @@ object ScreenTimeHelper {
         return sessions.sumOf { it.durationMs }
     }
 
+    fun getManageableApps(context: Context): List<Map<String, Any?>> {
+        val pm = context.packageManager
+        val homePackages = resolveHomeLauncherPackages(pm)
+        val appGoalMinutes = NotistarPrefs.getAppScreenGoalMinutes(context)
+        val now = System.currentTimeMillis()
+        val todayStart = normalizeDayStart(now)
+        val granted = isUsageAccessGranted(context)
+        if (granted) {
+            syncRecentUsageEventsToDb(context, now, force = false)
+        }
+
+        val dbHelper = NotificationDatabaseHelper.getInstance(context)
+        val todaySessions = if (granted) {
+            dbHelper.queryScreenSessions(todayStart, now)
+        } else {
+            emptyList()
+        }
+        val todayUsageByPkg = HashMap<String, Long>()
+        for (s in todaySessions) {
+            if (s.packageName == PACKAGE_LOCK_SCREEN || homePackages.contains(s.packageName)) continue
+            todayUsageByPkg[s.packageName] = (todayUsageByPkg[s.packageName] ?: 0L) + s.durationMs
+        }
+
+        val appsByPkg = HashMap<String, String>()
+        try {
+            val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+            val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.queryIntentActivities(launcherIntent, PackageManager.ResolveInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.queryIntentActivities(launcherIntent, 0)
+            }
+            for (info in resolved) {
+                val pkg = info.activityInfo?.packageName ?: continue
+                if (pkg == context.packageName || homePackages.contains(pkg)) continue
+                if (!appsByPkg.containsKey(pkg)) {
+                    appsByPkg[pkg] = info.loadLabel(pm)?.toString() ?: resolveAppName(pm, pkg)
+                }
+            }
+        } catch (_: Exception) {
+        }
+
+        for (pkg in appGoalMinutes.keys) {
+            if (!appsByPkg.containsKey(pkg) && pkg != context.packageName) {
+                appsByPkg[pkg] = resolveAppName(pm, pkg)
+            }
+        }
+        for (pkg in todayUsageByPkg.keys) {
+            if (!appsByPkg.containsKey(pkg) && pkg != context.packageName && !homePackages.contains(pkg)) {
+                appsByPkg[pkg] = resolveAppName(pm, pkg)
+            }
+        }
+
+        return appsByPkg.entries
+            .map { (pkg, label) ->
+                mapOf(
+                    "packageName" to pkg,
+                    "appName" to label,
+                    "durationMs" to (todayUsageByPkg[pkg] ?: 0L),
+                    "goalMinutes" to (appGoalMinutes[pkg] ?: 0),
+                )
+            }
+            .sortedWith(
+                compareByDescending<Map<String, Any?>> { ((it["goalMinutes"] as? Int) ?: 0) > 0 }
+                    .thenByDescending { (it["durationMs"] as? Long) ?: 0L }
+                    .thenBy { ((it["appName"] as? String) ?: "").lowercase(Locale.getDefault()) }
+            )
+    }
+
     @Synchronized
-    fun syncRecentUsageEventsToDb(context: Context, now: Long = System.currentTimeMillis()) {
+    fun syncRecentUsageEventsToDb(
+        context: Context,
+        now: Long = System.currentTimeMillis(),
+        force: Boolean = false,
+    ) {
         if (!isUsageAccessGranted(context)) return
+        val minIntervalMs = if (force) 700L else 2_500L
+        if ((now - lastSyncAtMs) < minIntervalMs && lastSyncAtMs > 0L) return
         val usageStatsManager =
             context.getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager ?: return
         val pm = context.packageManager
@@ -82,26 +160,87 @@ object ScreenTimeHelper {
         val nameCache = HashMap<String, String>()
         val trackableCache = HashMap<String, Boolean>()
 
-        fun isTrackableApp(pkg: String?): Boolean {
+        fun isTrackableApp(pkg: String?): Boolean =
+            isTrackableAppInternal(pm, homePackages, trackableCache, pkg)
+
+        fun isHomeOrTrackableApp(pkg: String?): Boolean {
             if (pkg.isNullOrBlank()) return false
-            trackableCache[pkg]?.let { return it }
-            val result = when {
-                pkg == "android" || pkg == "com.android.systemui" -> false
-                homePackages.contains(pkg) -> false
-                pm.getLaunchIntentForPackage(pkg) != null -> true
-                else -> false
-            }
-            trackableCache[pkg] = result
-            return result
+            return homePackages.contains(pkg) || isTrackableApp(pkg)
         }
 
         fun appName(pkg: String): String =
             nameCache.getOrPut(pkg) { resolveAppName(pm, pkg) }
 
-        val queryStart = normalizeDayStart(now) - (7L * DAY_MS)
-        val collectedSessions = ArrayList<NotificationDatabaseHelper.ScreenSessionRecord>()
+        fun sessionLabel(pkg: String): String =
+            if (homePackages.contains(pkg)) "Home Screen" else appName(pkg)
+
+        val sevenDaysAgo = normalizeDayStart(now) - (7L * DAY_MS)
+        val persistedLastSync = NotistarPrefs.getLastScreenSyncAt(context)
+        val needsBackfill = !NotistarPrefs.isScreenHabitBackfilled(context)
+        val queryStart = if (!needsBackfill && persistedLastSync > 0L) {
+            maxOf(sevenDaysAgo, persistedLastSync - (12L * HOUR_MS))
+        } else {
+            sevenDaysAgo
+        }
+        val minWriteEndAt = if (!needsBackfill && persistedLastSync > 0L) {
+            (persistedLastSync - 60_000L).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        val replaceFromStartAtMs = if (needsBackfill || persistedLastSync <= 0L) {
+            queryStart
+        } else {
+            maxOf(queryStart, persistedLastSync - (15L * 60_000L))
+        }
+
+        val rawSegments = ArrayList<NotificationDatabaseHelper.ScreenSessionRecord>()
         val collectedUnlocks = ArrayList<Long>()
-        val activeForegroundStart = HashMap<String, Long>()
+        val resumeTransitions = ArrayList<Pair<Long, String>>()
+        val activeClassesByPkg = HashMap<String, MutableMap<String, Int>>()
+        val pkgSessionStart = HashMap<String, Long>()
+
+        fun closePackageSession(pkg: String, atTs: Long) {
+            activeClassesByPkg.remove(pkg)
+            val startTs = pkgSessionStart.remove(pkg) ?: return
+            if (atTs > startTs && isHomeOrTrackableApp(pkg)) {
+                rawSegments.add(
+                    NotificationDatabaseHelper.ScreenSessionRecord(
+                        packageName = pkg,
+                        appName = sessionLabel(pkg),
+                        startAt = startTs,
+                        endAt = atTs,
+                        durationMs = atTs - startTs
+                    )
+                )
+            }
+        }
+
+        fun closeActiveForeground(atTs: Long) {
+            if (pkgSessionStart.isEmpty()) {
+                activeClassesByPkg.clear()
+                return
+            }
+            for ((activePkg, startTs) in pkgSessionStart) {
+                if (atTs > startTs && isHomeOrTrackableApp(activePkg)) {
+                    rawSegments.add(
+                        NotificationDatabaseHelper.ScreenSessionRecord(
+                            packageName = activePkg,
+                            appName = sessionLabel(activePkg),
+                            startAt = startTs,
+                            endAt = atTs,
+                            durationMs = atTs - startTs
+                        )
+                    )
+                }
+            }
+            activeClassesByPkg.clear()
+            pkgSessionStart.clear()
+        }
+
+        var isDeviceLocked: Boolean? = null
+        var screenAwakeStart: Long? = null
+        var awakeUnlocked = false
+        var awakeSawActivity = false
 
         try {
             val events = usageStatsManager.queryEvents(queryStart, now) ?: return
@@ -113,81 +252,104 @@ object ScreenTimeHelper {
                 val type = event.eventType
 
                 if (isForegroundEvent(type)) {
-                    if (pkg != null && isTrackableApp(pkg)) {
-                        val others = activeForegroundStart.entries.filter { it.key != pkg }.toList()
-                        for ((otherPkg, startTs) in others) {
-                            if (ts > startTs) {
-                                collectedSessions.add(
-                                    NotificationDatabaseHelper.ScreenSessionRecord(
-                                        packageName = otherPkg,
-                                        appName = appName(otherPkg),
-                                        startAt = startTs,
-                                        endAt = ts,
-                                        durationMs = ts - startTs
-                                    )
-                                )
+                    if (pkg != null && isHomeOrTrackableApp(pkg)) {
+                        resumeTransitions.add(ts to pkg)
+                        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                            // Pre-Q supports a single foreground activity; close other packages cleanly.
+                            val others = pkgSessionStart.keys.filter { it != pkg }
+                            for (otherPkg in others) {
+                                closePackageSession(otherPkg, ts)
                             }
-                            activeForegroundStart.remove(otherPkg)
                         }
-                        if (!activeForegroundStart.containsKey(pkg)) {
-                            activeForegroundStart[pkg] = ts
+                        val classKey = event.className ?: "__default__"
+                        val classCounts = activeClassesByPkg.getOrPut(pkg) { HashMap() }
+                        classCounts[classKey] = (classCounts[classKey] ?: 0) + 1
+                        if (!pkgSessionStart.containsKey(pkg)) {
+                            pkgSessionStart[pkg] = ts
                         }
+                        awakeSawActivity = true
+                    } else if (pkg != null && pkg != "android" && pkg != "com.android.systemui") {
+                        awakeSawActivity = true
                     }
                 } else if (isBackgroundEvent(type)) {
-                    if (pkg != null) {
-                        val startTs = activeForegroundStart.remove(pkg)
-                        if (startTs != null && ts > startTs && isTrackableApp(pkg)) {
-                            collectedSessions.add(
-                                NotificationDatabaseHelper.ScreenSessionRecord(
-                                    packageName = pkg,
-                                    appName = appName(pkg),
-                                    startAt = startTs,
-                                    endAt = ts,
-                                    durationMs = ts - startTs
-                                )
-                            )
+                    if (pkg != null && isHomeOrTrackableApp(pkg)) {
+                        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                            closePackageSession(pkg, ts)
+                        } else {
+                            val classKey = event.className ?: "__default__"
+                            val classCounts = activeClassesByPkg[pkg]
+                            if (classCounts != null) {
+                                val nextCount = (classCounts[classKey] ?: 0) - 1
+                                if (nextCount <= 0) {
+                                    classCounts.remove(classKey)
+                                } else {
+                                    classCounts[classKey] = nextCount
+                                }
+                                if (classCounts.isEmpty()) {
+                                    closePackageSession(pkg, ts)
+                                }
+                            }
                         }
                     }
-                } else if (isScreenOffOrKeyguardShown(type)) {
-                    for ((activePkg, startTs) in activeForegroundStart) {
-                        if (ts > startTs && isTrackableApp(activePkg)) {
-                            collectedSessions.add(
-                                NotificationDatabaseHelper.ScreenSessionRecord(
-                                    packageName = activePkg,
-                                    appName = appName(activePkg),
-                                    startAt = startTs,
-                                    endAt = ts,
-                                    durationMs = ts - startTs
-                                )
+                } else if (isScreenInteractiveEvent(type)) {
+                    screenAwakeStart = ts
+                    awakeUnlocked = false
+                    awakeSawActivity = pkgSessionStart.isNotEmpty()
+                } else if (isScreenNonInteractiveEvent(type)) {
+                    closeActiveForeground(ts)
+                    val awakeStart = screenAwakeStart
+                    if (awakeStart != null &&
+                        ts > awakeStart &&
+                        (ts - awakeStart) >= 1000L &&
+                        !awakeUnlocked &&
+                        !awakeSawActivity &&
+                        isDeviceLocked != false
+                    ) {
+                        rawSegments.add(
+                            NotificationDatabaseHelper.ScreenSessionRecord(
+                                packageName = PACKAGE_LOCK_SCREEN,
+                                appName = "Lock Screen",
+                                startAt = awakeStart,
+                                endAt = ts,
+                                durationMs = ts - awakeStart
                             )
-                        }
+                        )
                     }
-                    activeForegroundStart.clear()
+                    screenAwakeStart = null
+                    awakeUnlocked = false
+                    awakeSawActivity = false
+                } else if (isKeyguardShownEvent(type)) {
+                    isDeviceLocked = true
+                    closeActiveForeground(ts)
+                } else if (isDeviceLifecycleBoundaryEvent(type)) {
+                    closeActiveForeground(ts)
+                    screenAwakeStart = null
+                    awakeUnlocked = false
+                    awakeSawActivity = false
                 } else if (isUnlockEvent(type)) {
+                    isDeviceLocked = false
+                    awakeUnlocked = true
                     collectedUnlocks.add(ts)
                 }
             }
 
-            if (activeForegroundStart.isNotEmpty()) {
-                for ((activePkg, startTs) in activeForegroundStart) {
-                    if (now > startTs && isTrackableApp(activePkg)) {
-                        collectedSessions.add(
-                            NotificationDatabaseHelper.ScreenSessionRecord(
-                                packageName = activePkg,
-                                appName = appName(activePkg),
-                                startAt = startTs,
-                                endAt = now,
-                                durationMs = now - startTs
-                            )
-                        )
-                    }
-                }
-                activeForegroundStart.clear()
-            }
+            closeActiveForeground(now)
+
+            val mergedSessions = mergeIntraPackageSessions(rawSegments, resumeTransitions)
+                .filter { it.durationMs >= 1000L }
 
             NotificationDatabaseHelper.getInstance(context)
-                .saveScreenTimeSnapshot(collectedSessions, collectedUnlocks)
+                .saveScreenTimeSnapshot(
+                    sessions = mergedSessions,
+                    unlocks = collectedUnlocks,
+                    minEndAtMs = minWriteEndAt,
+                    replaceFromStartAtMs = replaceFromStartAtMs,
+                )
             lastSyncAtMs = now
+            NotistarPrefs.setLastScreenSyncAt(context, now)
+            if (needsBackfill) {
+                NotistarPrefs.setScreenHabitBackfilled(context, true)
+            }
         } catch (_: Exception) {
             // Direct-boot or OEM restricted state: degrade safely.
         }
@@ -216,7 +378,7 @@ object ScreenTimeHelper {
 
         // Sync recent UsageStats events into permanent SQLite archive first.
         if (granted) {
-            syncRecentUsageEventsToDb(context, now)
+            syncRecentUsageEventsToDb(context, now, force = true)
         }
 
         // Build 7-day bar window ending on Today if within last 7 days, or ending on selectedStart for older dates.
@@ -262,62 +424,127 @@ object ScreenTimeHelper {
         val homePackages = resolveHomeLauncherPackages(pm)
         val trackableCache = HashMap<String, Boolean>()
 
-        fun isTrackableApp(pkg: String?): Boolean {
-            if (pkg.isNullOrBlank()) return false
-            trackableCache[pkg]?.let { return it }
-            val result = when {
-                pkg == "android" || pkg == "com.android.systemui" -> false
-                homePackages.contains(pkg) -> false
-                pm.getLaunchIntentForPackage(pkg) != null -> true
-                else -> false
+        fun isTrackableApp(pkg: String?): Boolean =
+            isTrackableAppInternal(pm, homePackages, trackableCache, pkg)
+
+        // Query persisted sessions & unlocks in one DB round-trip covering both selected day & 7-day window.
+        val queryWindowStart = minOf(dayStarts[0], selectedStart)
+        val queryWindowEnd = maxOf(dayEnds[6], selectedEnd)
+        val allSessionsInWindow = dbHelper.queryScreenSessions(queryWindowStart, queryWindowEnd)
+        val allUnlocksInWindow = dbHelper.queryScreenUnlocks(queryWindowStart, queryWindowEnd)
+
+        val selectedAppSessions = ArrayList<NotificationDatabaseHelper.ScreenSessionRecord>()
+        val rawHomeSessions = ArrayList<NotificationDatabaseHelper.ScreenSessionRecord>()
+        val lockGlanceSessions = ArrayList<NotificationDatabaseHelper.ScreenSessionRecord>()
+        var lockScreenMs = 0L
+
+        for (raw in allSessionsInWindow) {
+            if (raw.endAt <= selectedStart || raw.startAt >= selectedEnd) continue
+            val clippedStart = maxOf(raw.startAt, selectedStart)
+            val clippedEnd = minOf(raw.endAt, selectedEnd)
+            val dur = clippedEnd - clippedStart
+            if (dur < 1000L) continue
+            val clipped = raw.copy(startAt = clippedStart, endAt = clippedEnd, durationMs = dur)
+            when {
+                clipped.packageName == PACKAGE_LOCK_SCREEN -> {
+                    lockGlanceSessions.add(clipped)
+                    lockScreenMs += dur
+                }
+                homePackages.contains(clipped.packageName) -> {
+                    rawHomeSessions.add(clipped)
+                }
+                else -> {
+                    selectedAppSessions.add(clipped)
+                }
             }
-            trackableCache[pkg] = result
-            return result
         }
 
-        // Query exact persisted sessions & unlocks for selected day from permanent SQLite archive
-        val selectedSessions = dbHelper.queryScreenSessions(selectedStart, selectedEnd)
-        val selectedUnlocks = dbHelper.queryScreenUnlocks(selectedStart, selectedEnd)
+        val selectedUnlocks = allUnlocksInWindow.filter { it in selectedStart..selectedEnd }
 
         val hourlyMs = LongArray(24)
         val selectedAppDurations = HashMap<String, Long>()
         val selectedAppLaunches = HashMap<String, Int>()
+        val selectedAppLongestSession = HashMap<String, Long>()
         var longestSessionMs = 0L
         var longestSessionPkg: String? = null
-        var selectedTotalMs = 0L
 
-        for (s in selectedSessions) {
-            selectedTotalMs += s.durationMs
+        for (s in selectedAppSessions) {
             selectedAppDurations[s.packageName] =
                 (selectedAppDurations[s.packageName] ?: 0L) + s.durationMs
             selectedAppLaunches[s.packageName] =
                 (selectedAppLaunches[s.packageName] ?: 0) + 1
+            val prevAppLongest = selectedAppLongestSession[s.packageName] ?: 0L
+            if (s.durationMs > prevAppLongest) {
+                selectedAppLongestSession[s.packageName] = s.durationMs
+            }
             if (s.durationMs > longestSessionMs) {
                 longestSessionMs = s.durationMs
                 longestSessionPkg = s.packageName
             }
-            var cursor = s.startAt
-            while (cursor < s.endAt) {
+        }
+
+        // Merge overlapping multi-window / split-screen intervals for wall-clock totals & hourly bars.
+        val mergedAppIntervals = mergeTimeIntervals(
+            selectedAppSessions.map { it.startAt to it.endAt }
+        )
+        var selectedTotalMs = 0L
+        for ((ivStart, ivEnd) in mergedAppIntervals) {
+            selectedTotalMs += (ivEnd - ivStart)
+            var cursor = ivStart
+            while (cursor < ivEnd) {
                 val hourIdx = ((cursor - selectedStart) / HOUR_MS).toInt().coerceIn(0, 23)
                 val nextHourBoundary = selectedStart + ((hourIdx + 1L) * HOUR_MS)
-                val sliceEnd = minOf(s.endAt, nextHourBoundary)
+                val sliceEnd = minOf(ivEnd, nextHourBoundary)
                 hourlyMs[hourIdx] += (sliceEnd - cursor)
                 cursor = sliceEnd
             }
         }
 
-        // Compute 7-day bar totals from permanent DB + queryAndAggregateUsageStats fallback if needed
+        // Subtract active app intervals from Home Screen so floating/split windows over launcher aren't double-counted.
+        val homeSessions = ArrayList<NotificationDatabaseHelper.ScreenSessionRecord>()
+        var homeScreenMs = 0L
+        for (h in rawHomeSessions) {
+            for ((hStart, hEnd) in subtractTimeIntervals(h.startAt, h.endAt, mergedAppIntervals)) {
+                val hDur = hEnd - hStart
+                if (hDur >= 1000L) {
+                    homeSessions.add(h.copy(startAt = hStart, endAt = hEnd, durationMs = hDur))
+                    homeScreenMs += hDur
+                }
+            }
+        }
+
+        // Compute 7-day bar totals using merged wall-clock intervals per day + queryAndAggregateUsageStats fallback if empty
         val usageStatsManager =
             context.getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager
+        val dailyIntervals = Array(7) { ArrayList<Pair<Long, Long>>() }
         val dailyTotalMs = LongArray(7)
         val dailyUnlocks = IntArray(7)
 
+        for (s in allSessionsInWindow) {
+            if (s.packageName == PACKAGE_LOCK_SCREEN || homePackages.contains(s.packageName)) {
+                continue
+            }
+            for (idx in 0 until 7) {
+                if (s.endAt <= dayStarts[idx] || s.startAt >= dayEnds[idx]) continue
+                val clippedStart = maxOf(s.startAt, dayStarts[idx])
+                val clippedEnd = minOf(s.endAt, dayEnds[idx])
+                if (clippedEnd - clippedStart >= 1000L) {
+                    dailyIntervals[idx].add(clippedStart to clippedEnd)
+                }
+            }
+        }
         for (idx in 0 until 7) {
-            val sessionsForDay = dbHelper.queryScreenSessions(dayStarts[idx], dayEnds[idx])
-            val unlocksForDay = dbHelper.queryScreenUnlocks(dayStarts[idx], dayEnds[idx])
-            dailyUnlocks[idx] = unlocksForDay.size
-            dailyTotalMs[idx] = sessionsForDay.sumOf { it.durationMs }
+            dailyTotalMs[idx] = sumMergedIntervals(mergeTimeIntervals(dailyIntervals[idx]))
+        }
+        for (ts in allUnlocksInWindow) {
+            for (idx in 0 until 7) {
+                if (ts in dayStarts[idx]..dayEnds[idx]) {
+                    dailyUnlocks[idx] += 1
+                }
+            }
+        }
 
+        for (idx in 0 until 7) {
             if (dailyTotalMs[idx] == 0L && usageStatsManager != null) {
                 try {
                     val aggMap: Map<String, UsageStats>? =
@@ -329,7 +556,7 @@ object ScreenTimeHelper {
                             val fgMs = stats.totalTimeInForeground
                             if (fgMs >= 1000L) {
                                 fallbackSum += fgMs
-                                if (dayStarts[idx] == selectedStart && selectedSessions.isEmpty()) {
+                                if (dayStarts[idx] == selectedStart && selectedAppSessions.isEmpty()) {
                                     selectedAppDurations[pkg] = fgMs
                                 }
                             }
@@ -379,13 +606,32 @@ object ScreenTimeHelper {
                     "appName" to resolveAppName(pm, pkg),
                     "durationMs" to durMs,
                     "launchCount" to (selectedAppLaunches[pkg] ?: 0),
+                    "longestSessionMs" to (selectedAppLongestSession[pkg] ?: 0L),
                     "notificationCount" to appNotifs,
                     "goalMinutes" to (appGoalMinutes[pkg] ?: 0)
                 )
             }
             .sortedByDescending { (it["durationMs"] as Long) }
 
-        val sessionEntries = selectedSessions.map { s ->
+        val sessionEntries = selectedAppSessions.map { s ->
+            mapOf(
+                "packageName" to s.packageName,
+                "appName" to s.appName,
+                "startAt" to s.startAt,
+                "endAt" to s.endAt,
+                "durationMs" to s.durationMs
+            )
+        }
+        val homeSessionEntries = homeSessions.map { s ->
+            mapOf(
+                "packageName" to s.packageName,
+                "appName" to s.appName,
+                "startAt" to s.startAt,
+                "endAt" to s.endAt,
+                "durationMs" to s.durationMs
+            )
+        }
+        val lockGlanceEntries = lockGlanceSessions.map { s ->
             mapOf(
                 "packageName" to s.packageName,
                 "appName" to s.appName,
@@ -404,6 +650,12 @@ object ScreenTimeHelper {
             "dayEndMs" to selectedEnd,
             "earliestRecordedAt" to earliestRecordedAt,
             "totalScreenTimeMs" to selectedTotalMs,
+            "homeScreenMs" to homeScreenMs,
+            "homeSessionCount" to homeSessions.size,
+            "homeSessions" to homeSessionEntries,
+            "lockScreenMs" to lockScreenMs,
+            "lockGlanceCount" to lockGlanceSessions.size,
+            "lockGlances" to lockGlanceEntries,
             "unlockCount" to selectedUnlocks.size,
             "launchCount" to totalLaunches,
             "notificationCount" to notifCount,
@@ -466,6 +718,12 @@ object ScreenTimeHelper {
             "dayEndMs" to selectedEnd,
             "earliestRecordedAt" to earliestRecordedAt,
             "totalScreenTimeMs" to 0L,
+            "homeScreenMs" to 0L,
+            "homeSessionCount" to 0,
+            "homeSessions" to emptyList<Map<String, Any?>>(),
+            "lockScreenMs" to 0L,
+            "lockGlanceCount" to 0,
+            "lockGlances" to emptyList<Map<String, Any?>>(),
             "unlockCount" to 0,
             "launchCount" to 0,
             "notificationCount" to notifCount,
@@ -482,21 +740,24 @@ object ScreenTimeHelper {
     }
 
     private fun resolveHomeLauncherPackages(pm: PackageManager): Set<String> {
-        return try {
+        val packages = HashSet<String>(KNOWN_HOME_LAUNCHERS)
+        try {
             val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
             val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 pm.queryIntentActivities(
                     intent,
-                    PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY.toLong())
+                    PackageManager.ResolveInfoFlags.of(0L)
                 )
             } else {
                 @Suppress("DEPRECATION")
-                pm.queryIntentActivities(intent, PackageManager.MATCH_DEFAULT_ONLY)
+                pm.queryIntentActivities(intent, 0)
             }
-            resolved.mapNotNull { it.activityInfo?.packageName }.toSet()
+            for (info in resolved) {
+                info.activityInfo?.packageName?.let { packages.add(it) }
+            }
         } catch (_: Exception) {
-            emptySet()
         }
+        return packages
     }
 
     private fun isForegroundEvent(eventType: Int): Boolean {
@@ -509,22 +770,174 @@ object ScreenTimeHelper {
 
     private fun isBackgroundEvent(eventType: Int): Boolean {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            return eventType == UsageEvents.Event.ACTIVITY_PAUSED ||
-                eventType == UsageEvents.Event.ACTIVITY_STOPPED
+            // Only ACTIVITY_PAUSED signals a resumed activity leaving foreground.
+            // ACTIVITY_STOPPED from an earlier activity arrives ~400ms after a new activity in
+            // the same app resumes, so treating STOPPED as exit cuts off intra-app sessions.
+            return eventType == UsageEvents.Event.ACTIVITY_PAUSED
         }
         @Suppress("DEPRECATION")
         return eventType == UsageEvents.Event.MOVE_TO_BACKGROUND
     }
 
-    private fun isScreenOffOrKeyguardShown(eventType: Int): Boolean {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            if (eventType == UsageEvents.Event.SCREEN_NON_INTERACTIVE ||
-                eventType == UsageEvents.Event.KEYGUARD_SHOWN
-            ) {
-                return true
-            }
+    private fun isDeviceLifecycleBoundaryEvent(eventType: Int): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            return eventType == UsageEvents.Event.DEVICE_SHUTDOWN ||
+                eventType == UsageEvents.Event.DEVICE_STARTUP
         }
         return false
+    }
+
+    private fun isTrackableAppInternal(
+        pm: PackageManager,
+        homePackages: Set<String>,
+        cache: MutableMap<String, Boolean>,
+        pkg: String?,
+    ): Boolean {
+        if (pkg.isNullOrBlank() || pkg == PACKAGE_LOCK_SCREEN) return false
+        cache[pkg]?.let { return it }
+        val result = when {
+            EXCLUDED_SYSTEM_PACKAGES.contains(pkg) -> false
+            homePackages.contains(pkg) -> false
+            INTERACTIVE_SYSTEM_PACKAGES.contains(pkg) -> true
+            pm.getLaunchIntentForPackage(pkg) != null -> true
+            else -> try {
+                val appInfo = pm.getApplicationInfo(pkg, 0)
+                (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) == 0
+            } catch (_: Exception) {
+                false
+            }
+        }
+        cache[pkg] = result
+        return result
+    }
+
+    private fun mergeIntraPackageSessions(
+        rawSegments: List<NotificationDatabaseHelper.ScreenSessionRecord>,
+        resumeTransitions: List<Pair<Long, String>>,
+    ): List<NotificationDatabaseHelper.ScreenSessionRecord> {
+        if (rawSegments.isEmpty()) return emptyList()
+        val sortedResumes = resumeTransitions.sortedBy { it.first }
+        fun hasOtherResumeInGap(pkg: String, fromInclusive: Long, toExclusive: Long): Boolean {
+            if (toExclusive <= fromInclusive || sortedResumes.isEmpty()) return false
+            var lo = 0
+            var hi = sortedResumes.size - 1
+            var firstAtOrAfter = sortedResumes.size
+            while (lo <= hi) {
+                val mid = (lo + hi) ushr 1
+                if (sortedResumes[mid].first >= fromInclusive) {
+                    firstAtOrAfter = mid
+                    hi = mid - 1
+                } else {
+                    lo = mid + 1
+                }
+            }
+            var idx = firstAtOrAfter
+            while (idx < sortedResumes.size && sortedResumes[idx].first < toExclusive) {
+                if (sortedResumes[idx].second != pkg) return true
+                idx++
+            }
+            return false
+        }
+
+        val byPkg = rawSegments.groupBy { it.packageName }
+        val merged = ArrayList<NotificationDatabaseHelper.ScreenSessionRecord>(rawSegments.size)
+        for ((pkg, list) in byPkg) {
+            if (pkg == PACKAGE_LOCK_SCREEN) {
+                merged.addAll(list)
+                continue
+            }
+            val sorted = list.sortedBy { it.startAt }
+            var current = sorted[0]
+            for (i in 1 until sorted.size) {
+                val next = sorted[i]
+                val gap = next.startAt - current.endAt
+                val canMerge = gap <= 2_000L &&
+                    (gap <= 0L || !hasOtherResumeInGap(pkg, current.endAt, next.startAt))
+                if (canMerge) {
+                    val newEnd = maxOf(current.endAt, next.endAt)
+                    current = current.copy(
+                        endAt = newEnd,
+                        durationMs = newEnd - current.startAt
+                    )
+                } else {
+                    merged.add(current)
+                    current = next
+                }
+            }
+            merged.add(current)
+        }
+        merged.sortBy { it.startAt }
+        return merged
+    }
+
+    private fun mergeTimeIntervals(intervals: List<Pair<Long, Long>>): List<Pair<Long, Long>> {
+        if (intervals.isEmpty()) return emptyList()
+        val sorted = intervals.filter { it.second > it.first }.sortedBy { it.first }
+        if (sorted.isEmpty()) return emptyList()
+        val merged = ArrayList<Pair<Long, Long>>(sorted.size)
+        var curStart = sorted[0].first
+        var curEnd = sorted[0].second
+        for (i in 1 until sorted.size) {
+            val (nextStart, nextEnd) = sorted[i]
+            if (nextStart <= curEnd) {
+                if (nextEnd > curEnd) curEnd = nextEnd
+            } else {
+                merged.add(curStart to curEnd)
+                curStart = nextStart
+                curEnd = nextEnd
+            }
+        }
+        merged.add(curStart to curEnd)
+        return merged
+    }
+
+    private fun sumMergedIntervals(mergedIntervals: List<Pair<Long, Long>>): Long {
+        var total = 0L
+        for ((s, e) in mergedIntervals) {
+            if (e > s) total += (e - s)
+        }
+        return total
+    }
+
+    private fun subtractTimeIntervals(
+        targetStart: Long,
+        targetEnd: Long,
+        excludedSortedMerged: List<Pair<Long, Long>>,
+    ): List<Pair<Long, Long>> {
+        if (targetEnd <= targetStart) return emptyList()
+        if (excludedSortedMerged.isEmpty()) return listOf(targetStart to targetEnd)
+        val result = ArrayList<Pair<Long, Long>>()
+        var cursor = targetStart
+        for ((exStart, exEnd) in excludedSortedMerged) {
+            if (exEnd <= cursor) continue
+            if (exStart >= targetEnd) break
+            if (exStart > cursor) {
+                result.add(cursor to minOf(exStart, targetEnd))
+            }
+            if (exEnd > cursor) {
+                cursor = exEnd
+            }
+            if (cursor >= targetEnd) break
+        }
+        if (cursor < targetEnd) {
+            result.add(cursor to targetEnd)
+        }
+        return result
+    }
+
+    private fun isScreenInteractiveEvent(eventType: Int): Boolean {
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+            eventType == UsageEvents.Event.SCREEN_INTERACTIVE
+    }
+
+    private fun isScreenNonInteractiveEvent(eventType: Int): Boolean {
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+            eventType == UsageEvents.Event.SCREEN_NON_INTERACTIVE
+    }
+
+    private fun isKeyguardShownEvent(eventType: Int): Boolean {
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+            eventType == UsageEvents.Event.KEYGUARD_SHOWN
     }
 
     private fun isUnlockEvent(eventType: Int): Boolean {
@@ -540,6 +953,43 @@ object ScreenTimeHelper {
             packageName
         }
     }
+
+    private val EXCLUDED_SYSTEM_PACKAGES = setOf(
+        "android",
+        "com.android.systemui",
+        "com.android.permissioncontroller",
+        "com.google.android.permissioncontroller",
+        "com.android.packageinstaller",
+        "com.google.android.packageinstaller",
+        "com.android.intentresolver",
+        "com.android.captiveportallogin",
+        "com.android.vpndialogs",
+    )
+
+    private val INTERACTIVE_SYSTEM_PACKAGES = setOf(
+        "com.android.settings",
+        "com.android.incallui",
+        "com.samsung.android.incallui",
+        "com.google.android.dialer",
+        "com.android.dialer",
+        "com.android.documentsui",
+        "com.google.android.documentsui",
+    )
+
+    private val KNOWN_HOME_LAUNCHERS = setOf(
+        "com.google.android.apps.nexuslauncher",
+        "com.sec.android.app.launcher",
+        "com.miui.home",
+        "com.oppo.launcher",
+        "com.coloros.launcher",
+        "com.bbk.launcher2",
+        "com.oneplus.launcher",
+        "net.oneplus.launcher",
+        "com.android.launcher3",
+        "com.huawei.android.launcher",
+        "com.nothing.launcher",
+        "com.motorola.launcher3",
+    )
 
     private const val HOUR_MS = 60L * 60L * 1000L
     private const val DAY_MS = 24L * HOUR_MS

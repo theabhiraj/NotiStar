@@ -61,6 +61,8 @@ abstract class NotistarApi {
     int? dedupWindowMs,
     String? togglePackageName,
     bool? toggleIgnored,
+    String? defaultFeedFilter,
+    String? themeMode,
   });
   Future<Uint8List?> getAppIcon(String packageName);
   Future<void> moveTaskToBack();
@@ -72,6 +74,7 @@ abstract class NotistarApi {
   });
   Future<bool> setScreenTimeGoal({String? packageName, required int goalMinutes});
   Future<bool> setStrictLimitMode(bool strict);
+  Future<List<ScreenTimeAppUsage>> getInstalledApps();
   Future<ExportResult> exportJson();
   Future<ImportResult> importJson();
 }
@@ -319,6 +322,8 @@ class MethodChannelNotistarApi implements NotistarApi {
     int? dedupWindowMs,
     String? togglePackageName,
     bool? toggleIgnored,
+    String? defaultFeedFilter,
+    String? themeMode,
   }) async {
     final args = <String, dynamic>{};
     if (captureEnabled != null) args['captureEnabled'] = captureEnabled;
@@ -327,6 +332,12 @@ class MethodChannelNotistarApi implements NotistarApi {
     if (togglePackageName != null && toggleIgnored != null) {
       args['togglePackageName'] = togglePackageName;
       args['toggleIgnored'] = toggleIgnored;
+    }
+    if (defaultFeedFilter != null) {
+      args['defaultFeedFilter'] = defaultFeedFilter;
+    }
+    if (themeMode != null) {
+      args['themeMode'] = themeMode;
     }
     final map = await _methodChannel.invokeMethod<Map<dynamic, dynamic>>(
       'updateSettings',
@@ -413,6 +424,17 @@ class MethodChannelNotistarApi implements NotistarApi {
       {'strict': strict},
     );
     return res ?? false;
+  }
+
+  @override
+  Future<List<ScreenTimeAppUsage>> getInstalledApps() async {
+    final list =
+        await _methodChannel.invokeMethod<List<dynamic>>('getInstalledApps');
+    if (list == null) return [];
+    return list
+        .whereType<Map<dynamic, dynamic>>()
+        .map(ScreenTimeAppUsage.fromMap)
+        .toList();
   }
 
   @override

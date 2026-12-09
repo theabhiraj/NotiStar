@@ -2,58 +2,82 @@ import 'package:flutter/cupertino.dart' show CupertinoPageTransitionsBuilder;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'models/notification_models.dart';
 import 'screens/home_screen.dart';
 import 'services/notistar_bridge.dart';
+import 'theme/notistar_theme.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
   runApp(NotistarApp(api: MethodChannelNotistarApi.instance));
 }
 
-class NotistarApp extends StatelessWidget {
+class NotistarApp extends StatefulWidget {
   const NotistarApp({super.key, required this.api});
 
   final NotistarApi api;
 
-  ThemeData _buildTheme(Brightness brightness) {
-    const brandIndigo = Color(0xFF3646D8);
-    final isDark = brightness == Brightness.dark;
+  @override
+  State<NotistarApp> createState() => _NotistarAppState();
+}
 
-    final bg = isDark ? const Color(0xFF0C0F16) : const Color(0xFFF7F8FA);
-    final cardSurface = isDark ? const Color(0xFF151924) : Colors.white;
-    final navSurface = isDark ? const Color(0xFF121621) : Colors.white;
-    final subtleFill =
-        isDark ? const Color(0xFF1D2232) : const Color(0xFFF0F2F8);
-    final activePill = isDark ? const Color(0xFF4858EB) : brandIndigo;
-    final inkPrimary =
-        isDark ? const Color(0xFFF1F3F9) : const Color(0xFF111827);
-    final inkSecondary =
-        isDark ? const Color(0xFF8E96B0) : const Color(0xFF6B7280);
-    final borderSubtle =
-        isDark ? const Color(0xFF232838) : const Color(0xFFE8EAF2);
+class _NotistarAppState extends State<NotistarApp> {
+  ThemeMode _themeMode = ThemeMode.system;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadInitialThemeMode();
+  }
+
+  Future<void> _loadInitialThemeMode() async {
+    try {
+      final settings = await widget.api.getSettings();
+      if (!mounted) return;
+      _applyThemeModeKey(settings.themeMode);
+    } catch (_) {
+      // Preserve default system theme if initial bridge call is unavailable.
+    }
+  }
+
+  void _applyThemeModeKey(String modeKey) {
+    final next = switch (CaptureSettings.normalizeThemeMode(modeKey)) {
+      'light' => ThemeMode.light,
+      'dark' => ThemeMode.dark,
+      _ => ThemeMode.system,
+    };
+    if (next != _themeMode && mounted) {
+      setState(() => _themeMode = next);
+    }
+  }
+
+  ThemeData _buildTheme(Brightness brightness) {
+    final isDark = brightness == Brightness.dark;
+    final tokens = isDark ? NotiStarColors.dark : NotiStarColors.light;
 
     final baseCs = ColorScheme.fromSeed(
-      seedColor: brandIndigo,
+      seedColor: tokens.accentPrimary,
       brightness: brightness,
     );
     final cs = baseCs.copyWith(
-      primary: isDark ? const Color(0xFF6E7DFF) : brandIndigo,
-      onPrimary: Colors.white,
-      primaryContainer:
-          isDark ? const Color(0xFF222D74) : const Color(0xFFEAEDFD),
+      primary: tokens.accentPrimary,
+      onPrimary: isDark ? const Color(0xFF090D14) : Colors.white,
+      primaryContainer: tokens.accentPrimarySoft,
       onPrimaryContainer:
-          isDark ? Colors.white : const Color(0xFF192266),
-      surface: cardSurface,
-      onSurface: inkPrimary,
-      onSurfaceVariant: inkSecondary,
-      surfaceContainerHighest: subtleFill,
-      outlineVariant: borderSubtle,
+          isDark ? const Color(0xFFE0F2FE) : const Color(0xFF192266),
+      secondary: tokens.accentPrimaryEnd,
+      surface: tokens.surfaceElevated,
+      onSurface: tokens.inkPrimary,
+      onSurfaceVariant: tokens.inkSecondary,
+      surfaceContainerHighest: tokens.surfaceInput,
+      outlineVariant: tokens.borderHairline,
     );
 
     final baseTheme = ThemeData(
       useMaterial3: true,
       colorScheme: cs,
-      scaffoldBackgroundColor: bg,
+      scaffoldBackgroundColor: tokens.canvasBg,
+      extensions: [tokens],
       pageTransitionsTheme: const PageTransitionsTheme(
         builders: {
           TargetPlatform.android: CupertinoPageTransitionsBuilder(),
@@ -63,141 +87,138 @@ class NotistarApp extends StatelessWidget {
     );
 
     final chipLabelColor = WidgetStateColor.resolveWith((states) {
-      return states.contains(WidgetState.selected) ? Colors.white : inkPrimary;
+      return states.contains(WidgetState.selected)
+          ? Colors.white
+          : tokens.inkPrimary;
     });
     final chipDeleteColor = WidgetStateColor.resolveWith((states) {
-      return states.contains(WidgetState.selected) ? Colors.white : inkSecondary;
+      return states.contains(WidgetState.selected)
+          ? Colors.white
+          : tokens.inkSecondary;
     });
 
     return baseTheme.copyWith(
       textTheme: baseTheme.textTheme.apply(
-        bodyColor: inkPrimary,
-        displayColor: inkPrimary,
+        bodyColor: tokens.inkPrimary,
+        displayColor: tokens.inkPrimary,
       ),
       appBarTheme: AppBarTheme(
-        toolbarHeight: 56,
+        toolbarHeight: 58,
         centerTitle: false,
         elevation: 0,
         scrolledUnderElevation: 0,
-        backgroundColor: bg,
-        foregroundColor: inkPrimary,
+        backgroundColor: tokens.canvasBg,
+        foregroundColor: tokens.inkPrimary,
         surfaceTintColor: Colors.transparent,
         systemOverlayStyle: SystemUiOverlayStyle(
           statusBarColor: Colors.transparent,
           statusBarIconBrightness: isDark ? Brightness.light : Brightness.dark,
           statusBarBrightness: isDark ? Brightness.dark : Brightness.light,
-          systemNavigationBarColor: navSurface,
+          systemNavigationBarColor: tokens.canvasBg,
           systemNavigationBarIconBrightness:
               isDark ? Brightness.light : Brightness.dark,
         ),
       ),
-      navigationBarTheme: NavigationBarThemeData(
-        height: 64,
-        elevation: 0,
-        backgroundColor: navSurface,
-        surfaceTintColor: Colors.transparent,
-        indicatorColor: isDark
-            ? activePill.withValues(alpha: 0.22)
-            : brandIndigo.withValues(alpha: 0.11),
-        iconTheme: WidgetStateProperty.resolveWith((states) {
-          final selected = states.contains(WidgetState.selected);
-          return IconThemeData(
-            color: selected ? cs.primary : inkSecondary,
-          );
-        }),
-        labelTextStyle: WidgetStateProperty.resolveWith((states) {
-          final selected = states.contains(WidgetState.selected);
-          return TextStyle(
-            fontSize: 12,
-            fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
-            color: selected ? cs.primary : inkSecondary,
-          );
-        }),
-      ),
       switchTheme: SwitchThemeData(
         thumbColor: WidgetStateProperty.resolveWith((states) {
           if (states.contains(WidgetState.selected)) return Colors.white;
-          return isDark ? Colors.grey.shade400 : Colors.grey.shade600;
+          return isDark ? const Color(0xFF94A3B8) : const Color(0xFF64748B);
         }),
         trackColor: WidgetStateProperty.resolveWith((states) {
-          if (states.contains(WidgetState.selected)) return activePill;
-          return isDark ? const Color(0xFF282D42) : const Color(0xFFD8DDF0);
+          if (states.contains(WidgetState.selected)) {
+            return tokens.accentPillFill;
+          }
+          return isDark ? const Color(0xFF1E293B) : const Color(0xFFD8DCEB);
         }),
         trackOutlineColor: WidgetStateProperty.all(Colors.transparent),
       ),
       bottomSheetTheme: BottomSheetThemeData(
         showDragHandle: false,
-        backgroundColor: cardSurface,
+        backgroundColor: tokens.surfaceElevated,
         surfaceTintColor: Colors.transparent,
         shape: const RoundedRectangleBorder(
-          borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+          borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
         ),
       ),
       chipTheme: ChipThemeData(
         showCheckmark: false,
         color: WidgetStateProperty.resolveWith((states) {
-          if (states.contains(WidgetState.selected)) return activePill;
-          return cardSurface;
+          if (states.contains(WidgetState.selected)) {
+            return tokens.accentPillFill;
+          }
+          return tokens.surfaceCard;
         }),
-        backgroundColor: cardSurface,
-        selectedColor: activePill,
+        backgroundColor: tokens.surfaceCard,
+        selectedColor: tokens.accentPillFill,
         deleteIconColor: chipDeleteColor,
-        iconTheme: IconThemeData(size: 16, color: inkSecondary),
+        iconTheme: IconThemeData(size: 16, color: tokens.inkSecondary),
         labelStyle: TextStyle(
-          fontSize: 13,
+          fontSize: 12.5,
           fontWeight: FontWeight.w600,
           color: chipLabelColor,
         ),
         shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(20),
+          borderRadius: BorderRadius.circular(999),
         ),
         side: BorderSide(
-          color: borderSubtle,
-          width: 0.9,
+          color: tokens.borderHairline,
+          width: 1.0,
         ),
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
       ),
       datePickerTheme: DatePickerThemeData(
-        backgroundColor: cardSurface,
+        backgroundColor: tokens.surfaceElevated,
         surfaceTintColor: Colors.transparent,
         dayForegroundColor: WidgetStateProperty.resolveWith((states) {
           if (states.contains(WidgetState.disabled)) {
-            return inkSecondary.withValues(alpha: 0.4);
+            return tokens.inkSecondary.withValues(alpha: 0.4);
           }
           if (states.contains(WidgetState.selected)) return Colors.white;
-          return inkPrimary;
+          return tokens.inkPrimary;
         }),
         dayBackgroundColor: WidgetStateProperty.resolveWith((states) {
-          if (states.contains(WidgetState.selected)) return activePill;
+          if (states.contains(WidgetState.selected)) {
+            return tokens.accentPillFill;
+          }
           return null;
         }),
         todayForegroundColor: WidgetStateProperty.resolveWith((states) {
           if (states.contains(WidgetState.selected)) return Colors.white;
-          return cs.primary;
+          return tokens.accentPrimary;
         }),
         todayBackgroundColor: WidgetStateProperty.resolveWith((states) {
-          if (states.contains(WidgetState.selected)) return activePill;
-          return cs.primaryContainer.withValues(alpha: 0.45);
+          if (states.contains(WidgetState.selected)) {
+            return tokens.accentPillFill;
+          }
+          return tokens.accentPrimarySoft;
         }),
-        todayBorder: BorderSide(color: cs.primary, width: 1),
+        todayBorder: BorderSide(color: tokens.accentPrimary, width: 1),
         weekdayStyle: TextStyle(
-          color: inkSecondary,
+          color: tokens.inkSecondary,
           fontSize: 12,
           fontWeight: FontWeight.w600,
         ),
         yearForegroundColor: WidgetStateProperty.resolveWith((states) {
           if (states.contains(WidgetState.selected)) return Colors.white;
-          return inkPrimary;
+          return tokens.inkPrimary;
         }),
         yearBackgroundColor: WidgetStateProperty.resolveWith((states) {
-          if (states.contains(WidgetState.selected)) return activePill;
+          if (states.contains(WidgetState.selected)) {
+            return tokens.accentPillFill;
+          }
           return null;
         }),
       ),
       snackBarTheme: SnackBarThemeData(
         behavior: SnackBarBehavior.floating,
+        backgroundColor:
+            isDark ? tokens.surfaceElevated : const Color(0xFF1E293B),
+        contentTextStyle: const TextStyle(
+          color: Colors.white,
+          fontWeight: FontWeight.w500,
+        ),
         shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(12),
+          borderRadius: BorderRadius.circular(14),
         ),
       ),
     );
@@ -208,10 +229,13 @@ class NotistarApp extends StatelessWidget {
     return MaterialApp(
       title: 'NotiStar',
       debugShowCheckedModeBanner: false,
-      themeMode: ThemeMode.system,
+      themeMode: _themeMode,
       theme: _buildTheme(Brightness.light),
       darkTheme: _buildTheme(Brightness.dark),
-      home: HomeScreen(api: api),
+      home: HomeScreen(
+        api: widget.api,
+        onThemeModeChanged: _applyThemeModeKey,
+      ),
     );
   }
 }

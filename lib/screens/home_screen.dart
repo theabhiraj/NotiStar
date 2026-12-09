@@ -1,25 +1,32 @@
 import 'dart:async';
+import 'dart:ui' show ImageFilter;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../models/notification_models.dart';
 import '../services/notistar_bridge.dart';
+import '../theme/notistar_theme.dart';
 import '../utils/formatters.dart';
 import '../utils/search_matcher.dart';
 import '../widgets/app_icon_avatar.dart';
 import '../widgets/date_filter_sheet.dart';
 import '../widgets/notification_detail_sheet.dart';
 import '../widgets/notification_tile.dart';
+import '../widgets/onboarding_gate.dart';
 import '../widgets/person_call_history_sheet.dart';
 import '../widgets/screen_time_tab.dart';
-import '../widgets/service_health_sheet.dart';
 import 'settings_screen.dart';
 
 class HomeScreen extends StatefulWidget {
-  const HomeScreen({super.key, required this.api});
+  const HomeScreen({
+    super.key,
+    required this.api,
+    this.onThemeModeChanged,
+  });
 
   final NotistarApi api;
+  final ValueChanged<String>? onThemeModeChanged;
 
   @override
   State<HomeScreen> createState() => _HomeScreenState();
@@ -44,6 +51,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   int _screenTimeDayOffset = 0;
   int? _screenTimeDayStartMs;
 
+  bool _initialStatusLoaded = false;
+  bool _holdingOnboardingScreen = false;
+  bool _hasInitializedDefaultFilter = false;
+  String _appliedDefaultFeedFilter = CaptureSettings.defaults.defaultFeedFilter;
+  Future<void>? _activeRefreshFuture;
+  bool _pendingSilentRefresh = false;
+
   bool _loadingFeed = true;
   bool _loadingMore = false;
   bool _hasMore = true;
@@ -54,12 +68,34 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   final FocusNode _appsSearchFocusNode = FocusNode();
   final ScrollController _feedScrollController = ScrollController();
   Timer? _searchDebounce;
+  Timer? _permissionSyncTimer1;
+  Timer? _permissionSyncTimer2;
+  Timer? _screenTimeLiveTimer;
   StreamSubscription<Map<dynamic, dynamic>>? _eventSub;
 
   FeedSearchFilters _filters = FeedSearchFilters.empty;
   int _feedRequestSeq = 0;
   String _appsSearchQuery = '';
   bool _hideCallLogBanner = false;
+
+  String get _defaultFeedFilter =>
+      FeedSearchFilters.normalizeDefaultFilter(_settings.defaultFeedFilter);
+
+  bool get _defaultShowAppsView => _defaultFeedFilter == 'apps';
+
+  FeedSearchFilters get _defaultFilters =>
+      FeedSearchFilters.forDefaultFilter(_defaultFeedFilter);
+
+  bool get _isAtDefaultFeedState {
+    if (_showAppsView != _defaultShowAppsView) return false;
+    if (_showAppsView && _appsSearchQuery.trim().isNotEmpty) return false;
+    return _filters.sameFiltersAs(_defaultFilters);
+  }
+
+  bool get _shouldShowFilterSummaryBar {
+    if (_showAppsView || _isAtDefaultFeedState) return false;
+    return _filters.hasAnyFilter;
+  }
 
   bool get _isAllSelected =>
       !_showAppsView &&
@@ -82,6 +118,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _searchDebounce?.cancel();
+    _permissionSyncTimer1?.cancel();
+    _permissionSyncTimer2?.cancel();
+    _screenTimeLiveTimer?.cancel();
     _eventSub?.cancel();
     _searchController.dispose();
     _appsSearchController.dispose();
@@ -91,10 +130,45 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     super.dispose();
   }
 
+  void _syncScreenTimeLiveTicker() {
+    _screenTimeLiveTimer?.cancel();
+    _screenTimeLiveTimer = null;
+    if (!mounted ||
+        _tabIndex != 1 ||
+        _screenTimeDayOffset != 0 ||
+        !_screenTimeReport.usageAccessGranted) {
+      return;
+    }
+    _screenTimeLiveTimer = Timer.periodic(const Duration(seconds: 4), (_) {
+      if (!mounted || _tabIndex != 1 || _screenTimeDayOffset != 0) {
+        _screenTimeLiveTimer?.cancel();
+        _screenTimeLiveTimer = null;
+        return;
+      }
+      _loadScreenTime(silent: true);
+    });
+  }
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
+      if (_tabIndex == 1) {
+        unawaited(_loadScreenTime(silent: true));
+      }
       _refreshAll(silent: true);
+      _syncScreenTimeLiveTicker();
+      _permissionSyncTimer1?.cancel();
+      _permissionSyncTimer2?.cancel();
+      _permissionSyncTimer1 = Timer(const Duration(milliseconds: 450), () {
+        if (mounted) _refreshAll(silent: true);
+      });
+      _permissionSyncTimer2 = Timer(const Duration(milliseconds: 1100), () {
+        if (mounted) _refreshAll(silent: true);
+      });
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.inactive) {
+      _screenTimeLiveTimer?.cancel();
+      _screenTimeLiveTimer = null;
     }
   }
 
@@ -103,6 +177,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       final type = event['type'];
       if (type == 'service_status') {
         final connected = event['listenerConnected'] == true;
+        final becameConnected = connected && !_status.listenerConnected;
         if (mounted) {
           setState(() {
             _status = ServiceStatus(
@@ -117,6 +192,15 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               model: _status.model,
             );
           });
+        }
+        if (becameConnected) {
+          _refreshAll(silent: true);
+        }
+      } else if (type == 'permissions_refresh') {
+        _refreshAll(silent: true);
+      } else if (type == 'screen_time_refresh') {
+        if (_tabIndex == 1 && _screenTimeDayOffset == 0) {
+          unawaited(_loadScreenTime(silent: true));
         }
       } else if (type == 'notification_added') {
         final data = event['data'];
@@ -157,6 +241,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     final matchesPackage = _filters.selectedPackages.isEmpty ||
         _filters.selectedPackages.contains(record.packageName);
     final matchesMode = switch (_filters.filterMode) {
+      'no_ongoing' => !record.isOngoing || record.isCall,
       'calls' => record.isCall,
       'deleted' => record.isDeletedNotice,
       _ => true,
@@ -222,31 +307,75 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     await _refreshAll();
   }
 
-  Future<void> _refreshAll({bool silent = false}) async {
+  Future<void> _refreshAll({bool silent = false}) {
+    if (_activeRefreshFuture != null) {
+      _pendingSilentRefresh = true;
+      return _activeRefreshFuture!;
+    }
+    final future = _performRefreshAll(silent: silent);
+    _activeRefreshFuture = future;
+    return future;
+  }
+
+  Future<void> _performRefreshAll({bool silent = false}) async {
+    const bridgeTimeout = Duration(seconds: 8);
     try {
-      final statusFuture = widget.api.ensureListenerBound();
-      final settingsFuture = widget.api.getSettings();
-      final statsFuture = widget.api.getStats();
+      final statusFuture =
+          widget.api.ensureListenerBound().timeout(bridgeTimeout);
+      final settingsFuture = widget.api.getSettings().timeout(bridgeTimeout);
+      final statsFuture = widget.api.getStats().timeout(bridgeTimeout);
 
       final status = await statusFuture;
       final settings = await settingsFuture;
       final stats = await statsFuture;
 
       if (!mounted) return;
+      final normalizedDefault =
+          FeedSearchFilters.normalizeDefaultFilter(settings.defaultFeedFilter);
+      final shouldApplyDefault = !_hasInitializedDefaultFilter ||
+          normalizedDefault != _appliedDefaultFeedFilter;
+
       setState(() {
+        _initialStatusLoaded = true;
         _status = status;
         _settings = settings;
         _stats = stats;
+        if (shouldApplyDefault) {
+          _hasInitializedDefaultFilter = true;
+          _appliedDefaultFeedFilter = normalizedDefault;
+          _showAppsView = normalizedDefault == 'apps';
+          _filters = FeedSearchFilters.forDefaultFilter(normalizedDefault);
+          _searchDebounce?.cancel();
+          _searchController.clear();
+          _appsSearchController.clear();
+          _appsSearchQuery = '';
+        }
+        if (!status.notificationAccessGranted) {
+          _holdingOnboardingScreen = true;
+        }
       });
+      widget.onThemeModeChanged?.call(settings.themeMode);
 
       await Future.wait([
-        _loadFeed(reset: true, silent: silent),
-        _loadApps(),
-        _loadScreenTime(silent: silent),
+        _loadFeed(reset: true, silent: silent).timeout(bridgeTimeout),
+        _loadApps().timeout(bridgeTimeout),
+        _loadScreenTime(silent: silent).timeout(bridgeTimeout),
       ]);
     } catch (_) {
       if (mounted) {
-        setState(() => _loadingFeed = false);
+        setState(() {
+          _initialStatusLoaded = true;
+          _loadingFeed = false;
+          _loadingMore = false;
+        });
+      }
+    } finally {
+      _activeRefreshFuture = null;
+      if (_pendingSilentRefresh && mounted) {
+        _pendingSilentRefresh = false;
+        unawaited(_refreshAll(silent: true));
+      } else {
+        _pendingSilentRefresh = false;
       }
     }
   }
@@ -286,7 +415,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         fromMs: fromMs,
         toMs: toMs,
         sortOrder: _filters.sortOrder == 'newest' ? null : _filters.sortOrder,
-      );
+      ).timeout(const Duration(seconds: 8));
       final countFuture = reset
           ? widget.api.countNotifications(
               search: cleanQuery.isEmpty ? null : cleanQuery,
@@ -296,7 +425,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               starredOnly: _filters.starredOnly,
               fromMs: fromMs,
               toMs: toMs,
-            )
+            ).timeout(const Duration(seconds: 8))
           : Future.value(_matchingCount);
 
       final items = await itemsFuture;
@@ -332,16 +461,19 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       setState(() => _loadingScreenTime = true);
     }
     try {
-      final report = await widget.api.getScreenTimeReport(
-        dayOffset: _screenTimeDayOffset,
-        dayStartMs: _screenTimeDayStartMs,
-      );
+      final report = await widget.api
+          .getScreenTimeReport(
+            dayOffset: _screenTimeDayOffset,
+            dayStartMs: _screenTimeDayStartMs,
+          )
+          .timeout(const Duration(seconds: 8));
       if (!mounted) return;
       setState(() {
         _screenTimeReport = report;
         _screenTimeDayOffset = report.dayOffset;
         _loadingScreenTime = false;
       });
+      _syncScreenTimeLiveTicker();
     } catch (_) {
       if (!mounted) return;
       setState(() => _loadingScreenTime = false);
@@ -349,9 +481,15 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _loadApps() async {
-    final apps = await widget.api.getAppSummaries();
-    if (!mounted) return;
-    setState(() => _appSummaries = apps);
+    try {
+      final apps = await widget.api
+          .getAppSummaries()
+          .timeout(const Duration(seconds: 8));
+      if (!mounted) return;
+      setState(() => _appSummaries = apps);
+    } catch (_) {
+      // Keep previously loaded app summaries on transient error/timeout.
+    }
   }
 
   void _onFeedScroll() {
@@ -538,6 +676,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           initialStats: _stats,
           onOpenDetail: _openDetailSheet,
           onChanged: _refreshAll,
+          onThemeModeChanged: widget.onThemeModeChanged,
         ),
       ),
     );
@@ -546,16 +685,86 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
   }
 
-  void _openHealthSheet() {
+  void _openSearchTipsSheet() {
+    final ns = context.nsColors;
     showModalBottomSheet<void>(
       context: context,
-      isScrollControlled: true,
       useSafeArea: true,
-      builder: (_) => ServiceHealthSheet(
-        api: widget.api,
-        status: _status,
-        settings: _settings,
-        onRefresh: _refreshAll,
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 14, 20, 22),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Center(
+                child: Container(
+                  width: 36,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: ns.borderHairline,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 14),
+              Text(
+                'Search Tips',
+                style: TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.w700,
+                  color: ns.inkPrimary,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                'Combine keywords or smart prefixes inside the search bar.',
+                style: TextStyle(fontSize: 13, color: ns.inkSecondary),
+              ),
+              const SizedBox(height: 12),
+              for (final item in const [
+                ('app:whatsapp', 'Filter inside a specific app'),
+                ('from:aarav', 'Match sender or conversation title'),
+                ('deleted:wait', 'Search recovered deleted messages'),
+                ('"exact phrase"', 'Match words in exact order'),
+                ('otp -123456', 'Exclude terms with a minus sign'),
+              ])
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 5),
+                  child: Row(
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 9,
+                          vertical: 4,
+                        ),
+                        decoration: BoxDecoration(
+                          color: ns.surfaceInput,
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(color: ns.borderHairline),
+                        ),
+                        child: Text(
+                          item.$1,
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                            color: ns.accentPrimary,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          item.$2,
+                          style: TextStyle(fontSize: 13, color: ns.inkSecondary),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -589,9 +798,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     _searchController.clear();
     _appsSearchController.clear();
     setState(() {
-      _filters = FeedSearchFilters.empty;
+      _filters = _defaultFilters;
       _appsSearchQuery = '';
-      _showAppsView = false;
+      _showAppsView = _defaultShowAppsView;
     });
     _loadFeed(reset: true);
   }
@@ -608,9 +817,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
     if (_tabIndex != 0) {
       setState(() => _tabIndex = 0);
+      _syncScreenTimeLiveTicker();
       return;
     }
-    if (_showAppsView) {
+    if (_showAppsView && !_defaultShowAppsView) {
       _appsSearchController.clear();
       setState(() {
         _appsSearchQuery = '';
@@ -619,7 +829,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       _loadFeed(reset: true);
       return;
     }
-    if (_filters.hasAnyFilter) {
+    if (!_isAtDefaultFeedState) {
       _resetFeedFilters();
       return;
     }
@@ -628,117 +838,149 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final cs = theme.colorScheme;
-    final isDark = theme.brightness == Brightness.dark;
+    if (!_initialStatusLoaded) {
+      return const Scaffold(
+        body: Center(child: CircularProgressIndicator()),
+      );
+    }
+
+    if (!_status.notificationAccessGranted || _holdingOnboardingScreen) {
+      return PopScope(
+        canPop: false,
+        onPopInvokedWithResult: (didPop, _) {
+          if (!didPop) {
+            widget.api.moveTaskToBack();
+          }
+        },
+        child: OnboardingGate(
+          api: widget.api,
+          status: _status,
+          onRefresh: () => _refreshAll(silent: true),
+          onContinue: () {
+            if (!_status.notificationAccessGranted) return;
+            setState(() {
+              _holdingOnboardingScreen = false;
+              if (_notifications.isNotEmpty) {
+                _loadingFeed = false;
+              }
+            });
+            _refreshAll(silent: _notifications.isNotEmpty);
+          },
+        ),
+      );
+    }
+
+    final ns = context.nsColors;
     return PopScope(
       canPop: false,
       onPopInvokedWithResult: _handleBackPress,
       child: Scaffold(
+        extendBody: true,
         appBar: AppBar(
           titleSpacing: 16,
-          title: const Text(
+          title: Text(
             'NotiStar',
             style: TextStyle(
               fontWeight: FontWeight.w800,
               fontSize: 22,
               letterSpacing: -0.4,
+              color: ns.inkPrimary,
             ),
           ),
           actions: [
             _StatusPill(
               status: _status,
               captureEnabled: _settings.captureEnabled,
-              onTap: _openHealthSheet,
             ),
-            if (_tabIndex == 0) ...[
-              IconButton(
-                onPressed: _toggleStarredFilter,
-                tooltip: 'Starred',
-                icon: Icon(
-                  _filters.starredOnly
-                      ? Icons.star_rounded
-                      : Icons.star_outline_rounded,
-                  color: _filters.starredOnly
-                      ? Colors.amber.shade600
-                      : cs.onSurfaceVariant,
+            const SizedBox(width: 8),
+            _HeaderCircleButton(
+              tooltip: 'Starred',
+              active: _filters.starredOnly,
+              activeColor: ns.amberInk,
+              activeBg: ns.amberBg,
+              activeBorder: ns.amberBorder,
+              icon: _filters.starredOnly
+                  ? Icons.star_rounded
+                  : Icons.star_outline_rounded,
+              onTap: () {
+                if (_tabIndex != 0) {
+                  setState(() => _tabIndex = 0);
+                  _syncScreenTimeLiveTicker();
+                }
+                _toggleStarredFilter();
+              },
+            ),
+            const SizedBox(width: 8),
+            _HeaderCircleButton(
+              tooltip: 'Settings',
+              icon: Icons.settings_outlined,
+              onTap: _openSettingsScreen,
+            ),
+            const SizedBox(width: 16),
+          ],
+        ),
+        body: Stack(
+          children: [
+            IndexedStack(
+              index: _tabIndex,
+              children: [
+                _buildFeedTab(),
+                ScreenTimeTab(
+                  api: widget.api,
+                  report: _screenTimeReport,
+                  loading: _loadingScreenTime,
+                  selectedDayOffset: _screenTimeDayOffset,
+                  onSelectDayOffset: (offset) {
+                    setState(() {
+                      _screenTimeDayOffset = offset;
+                      _screenTimeDayStartMs = null;
+                    });
+                    _loadScreenTime();
+                  },
+                  onSelectDateMs: (dayStartMs) {
+                    setState(() {
+                      _screenTimeDayStartMs = dayStartMs;
+                    });
+                    _loadScreenTime();
+                  },
+                  onRefresh: _loadScreenTime,
+                  onRequestUsageAccess: () async {
+                    await widget.api.openUsageAccessSettings();
+                  },
+                  onOpenNotificationDetail: _openDetailSheet,
+                  onFilterAppInFeed: (pkg) {
+                    setState(() {
+                      _tabIndex = 0;
+                      _showAppsView = false;
+                      _filters = _filters.copyWith(selectedPackages: {pkg});
+                    });
+                    _loadFeed(reset: true);
+                  },
+                ),
+              ],
+            ),
+            Positioned(
+              left: 0,
+              right: 0,
+              bottom: 16,
+              child: SafeArea(
+                top: false,
+                child: Center(
+                  child: _FloatingBottomDock(
+                    selectedIndex: _tabIndex,
+                    onSelect: (index) {
+                      setState(() => _tabIndex = index);
+                      if (index == 1) {
+                        _loadScreenTime(silent: true);
+                      } else {
+                        _syncScreenTimeLiveTicker();
+                      }
+                    },
+                  ),
                 ),
               ),
-              IconButton(
-                onPressed: _openSettingsScreen,
-                icon: Icon(Icons.settings_rounded, color: cs.primary),
-                tooltip: 'Settings',
-              ),
-            ] else
-              const SizedBox(width: 12),
-          ],
-        ),
-        body: IndexedStack(
-          index: _tabIndex,
-          children: [
-            _buildFeedTab(),
-            ScreenTimeTab(
-              api: widget.api,
-              report: _screenTimeReport,
-              loading: _loadingScreenTime,
-              selectedDayOffset: _screenTimeDayOffset,
-              onSelectDayOffset: (offset) {
-                setState(() {
-                  _screenTimeDayOffset = offset;
-                  _screenTimeDayStartMs = null;
-                });
-                _loadScreenTime();
-              },
-              onSelectDateMs: (dayStartMs) {
-                setState(() {
-                  _screenTimeDayStartMs = dayStartMs;
-                });
-                _loadScreenTime();
-              },
-              onRefresh: _loadScreenTime,
-              onRequestUsageAccess: () async {
-                await widget.api.openUsageAccessSettings();
-              },
-              onOpenNotificationDetail: _openDetailSheet,
-              onFilterAppInFeed: (pkg) {
-                setState(() {
-                  _tabIndex = 0;
-                  _showAppsView = false;
-                  _filters = _filters.copyWith(selectedPackages: {pkg});
-                });
-                _loadFeed(reset: true);
-              },
             ),
           ],
-        ),
-        bottomNavigationBar: Container(
-          decoration: BoxDecoration(
-            border: Border(
-              top: BorderSide(
-                color: cs.outlineVariant.withValues(alpha: isDark ? 0.55 : 0.75),
-                width: 0.75,
-              ),
-            ),
-          ),
-          child: NavigationBar(
-            selectedIndex: _tabIndex,
-            onDestinationSelected: (index) {
-              setState(() => _tabIndex = index);
-              if (index == 1) _loadScreenTime(silent: true);
-            },
-            destinations: const [
-              NavigationDestination(
-                icon: Icon(Icons.home_outlined),
-                selectedIcon: Icon(Icons.home_rounded),
-                label: 'Feed',
-              ),
-              NavigationDestination(
-                icon: Icon(Icons.donut_large_outlined),
-                selectedIcon: Icon(Icons.donut_large_rounded),
-                label: 'Screen Time',
-              ),
-            ],
-          ),
         ),
       ),
     );
@@ -757,10 +999,14 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             onGrantPressed: () async {
               await widget.api.openNotificationAccessSettings();
             },
-            onChecklistPressed: _openHealthSheet,
           )
         else if (!_status.batteryOptimizationIgnored)
-          _BatteryBanner(onTap: _openHealthSheet)
+          _BatteryBanner(
+            onTap: () async {
+              await widget.api.requestIgnoreBatteryOptimizations();
+              await _refreshAll(silent: true);
+            },
+          )
         else if (!_status.callLogGranted &&
             (!_hideCallLogBanner || _filters.filterMode == 'calls'))
           _CallLogBanner(
@@ -779,8 +1025,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               _showAppsView ? _appsSearchController : _searchController,
           focusNode:
               _showAppsView ? _appsSearchFocusNode : _feedSearchFocusNode,
-          hintText:
-              _showAppsView ? 'Search apps...' : 'Search notifications...',
+          hintText: _showAppsView
+              ? 'Search apps...'
+              : 'Search notifications, apps, deleted...',
           hasText: _showAppsView
               ? _appsSearchQuery.isNotEmpty
               : _filters.query.isNotEmpty,
@@ -799,9 +1046,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               _onSearchChanged('', immediate: true);
             }
           },
+          onShowTips: _showAppsView ? null : _openSearchTipsSheet,
         ),
         _buildFeedChipsBar(cs),
-        if (!_showAppsView && _filters.hasAnyFilter)
+        if (_shouldShowFilterSummaryBar)
           _buildActiveFilterSummaryBar(theme, cs),
         Expanded(
           child: _showAppsView
@@ -822,51 +1070,61 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     required ValueChanged<String> onChanged,
     ValueChanged<String>? onSubmitted,
     required VoidCallback onClear,
+    VoidCallback? onShowTips,
   }) {
-    final fieldFill = cs.surfaceContainerHighest;
+    final ns = context.nsColors;
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
-      child: DecoratedBox(
+      child: Container(
+        height: 46,
         decoration: BoxDecoration(
-          color: fieldFill,
-          borderRadius: BorderRadius.circular(24),
-          border: Border.all(
-            color: cs.outlineVariant.withValues(alpha: isDark ? 0.75 : 0.85),
-            width: 0.85,
-          ),
+          color: ns.surfaceInput,
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(color: ns.borderHairline, width: 1),
         ),
+        alignment: Alignment.center,
         child: TextField(
           controller: controller,
           focusNode: focusNode,
-          style: TextStyle(color: cs.onSurface, fontSize: 14.5),
+          style: TextStyle(color: ns.inkPrimary, fontSize: 14),
           textInputAction: TextInputAction.search,
           onSubmitted: onSubmitted,
           onChanged: onChanged,
           decoration: InputDecoration(
             hintText: hintText,
-            hintStyle: TextStyle(color: cs.onSurfaceVariant, fontSize: 14.5),
+            hintStyle: TextStyle(color: ns.inkTertiary, fontSize: 14),
             prefixIcon: Icon(
               Icons.search_rounded,
-              color: hasText ? cs.primary : cs.onSurfaceVariant,
-              size: 21,
+              color: hasText ? ns.accentPrimary : ns.inkSecondary,
+              size: 20,
             ),
             suffixIcon: hasText
                 ? IconButton(
                     tooltip: 'Clear search',
                     icon: Icon(
                       Icons.close_rounded,
-                      size: 20,
-                      color: cs.onSurfaceVariant,
+                      size: 19,
+                      color: ns.inkSecondary,
                     ),
                     onPressed: onClear,
                   )
-                : null,
+                : (onShowTips != null
+                    ? IconButton(
+                        tooltip: 'Search syntax',
+                        icon: Icon(
+                          Icons.tune_rounded,
+                          size: 19,
+                          color: ns.inkSecondary,
+                        ),
+                        onPressed: onShowTips,
+                      )
+                    : null),
             border: InputBorder.none,
             enabledBorder: InputBorder.none,
             focusedBorder: InputBorder.none,
             isDense: true,
             contentPadding:
-                const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
           ),
         ),
       ),
@@ -874,12 +1132,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   TextStyle _chipLabelStyle(ColorScheme cs, bool selected) => TextStyle(
-        fontSize: 13,
+        fontSize: 12.5,
         fontWeight: FontWeight.w600,
-        color: selected ? Colors.white : cs.onSurface,
+        color: selected ? Colors.white : context.nsColors.inkPrimary,
       );
 
   Widget _buildFeedChipsBar(ColorScheme cs) {
+    final ns = context.nsColors;
     final selectedPkgs = _filters.selectedPackages;
     final hasSinglePkg = selectedPkgs.length == 1;
     final appLabel = selectedPkgs.isEmpty
@@ -888,6 +1147,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             ? _appNameForPackage(selectedPkgs.first)
             : '${selectedPkgs.length} apps');
 
+    final isNoOngoing = !_showAppsView && _filters.filterMode == 'no_ongoing';
     final isCalls = !_showAppsView && _filters.filterMode == 'calls';
     final isToday = !_showAppsView && _filters.timePreset == 'today';
     final isDateFilterActive = !_showAppsView &&
@@ -905,12 +1165,30 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       return '${formatDayHeader(range.start.millisecondsSinceEpoch)} – ${formatDayHeader(range.end.millisecondsSinceEpoch)}';
     }
 
-    return SingleChildScrollView(
-      scrollDirection: Axis.horizontal,
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-      child: Row(
-        children: [
-          ChoiceChip(
+    final defaultKey = _defaultFeedFilter;
+    const baseOrder = ['all', 'no_ongoing', 'apps', 'calls', 'today'];
+    final orderedKeys = <String>[
+      defaultKey,
+      ...baseOrder.where((k) => k != defaultKey),
+    ];
+
+    Widget? defaultDot(String key, bool selected) {
+      if (key != defaultKey) return null;
+      return Container(
+        width: 6,
+        height: 6,
+        decoration: BoxDecoration(
+          color: selected ? Colors.white : ns.accentPrimary,
+          shape: BoxShape.circle,
+        ),
+      );
+    }
+
+    Widget buildChipForKey(String key) {
+      switch (key) {
+        case 'all':
+          return ChoiceChip(
+            avatar: defaultDot('all', _isAllSelected),
             label: const Text('All'),
             labelStyle: _chipLabelStyle(cs, _isAllSelected),
             selected: _isAllSelected,
@@ -928,9 +1206,24 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               });
               _loadFeed(reset: true);
             },
-          ),
-          const SizedBox(width: 8),
-          ChoiceChip(
+          );
+        case 'no_ongoing':
+          return ChoiceChip(
+            avatar: defaultDot('no_ongoing', isNoOngoing),
+            label: const Text('No ongoing'),
+            labelStyle: _chipLabelStyle(cs, isNoOngoing),
+            selected: isNoOngoing,
+            onSelected: (_) {
+              setState(() {
+                _showAppsView = false;
+                _filters = _filters.copyWith(filterMode: 'no_ongoing');
+              });
+              _loadFeed(reset: true);
+            },
+          );
+        case 'apps':
+          return ChoiceChip(
+            avatar: defaultDot('apps', _showAppsView),
             label: Text('Apps (${_appSummaries.length})'),
             labelStyle: _chipLabelStyle(cs, _showAppsView),
             selected: _showAppsView,
@@ -946,43 +1239,28 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 _loadFeed(reset: true);
               }
             },
-          ),
-          if (appLabel != null) ...[
-            const SizedBox(width: 8),
-            InputChip(
-              label: Text(appLabel),
-              labelStyle: _chipLabelStyle(cs, true),
-              selected: true,
-              deleteIconColor: Colors.white,
-              onPressed: () {
-                setState(() => _showAppsView = true);
-                _loadApps();
-              },
-              onDeleted: () {
-                setState(
-                  () => _filters = _filters.copyWith(selectedPackages: {}),
-                );
-                _loadFeed(reset: true);
-              },
-            ),
-          ],
-          const SizedBox(width: 8),
-          ChoiceChip(
+          );
+        case 'calls':
+          return ChoiceChip(
+            avatar: defaultDot('calls', isCalls),
             label: const Text('Calls'),
             labelStyle: _chipLabelStyle(cs, isCalls),
             selected: isCalls,
             onSelected: (val) {
+              if (!val && _defaultFeedFilter == 'calls') return;
               setState(() {
                 _showAppsView = false;
                 _filters = _filters.copyWith(
-                  filterMode: val ? 'calls' : 'all',
+                  filterMode: val ? 'calls' : _defaultFilters.filterMode,
                 );
               });
               _loadFeed(reset: true);
             },
-          ),
-          const SizedBox(width: 8),
-          FilterChip(
+          );
+        case 'today':
+        default:
+          return FilterChip(
+            avatar: defaultDot('today', isToday),
             label: const Text('Today'),
             labelStyle: _chipLabelStyle(cs, isToday),
             selected: isToday,
@@ -996,8 +1274,38 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               });
               _loadFeed(reset: true);
             },
-          ),
-          const SizedBox(width: 8),
+          );
+      }
+    }
+
+    return SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      padding: const EdgeInsets.fromLTRB(16, 2, 16, 6),
+      child: Row(
+        children: [
+          for (final key in orderedKeys) ...[
+            buildChipForKey(key),
+            const SizedBox(width: 8),
+            if (key == 'apps' && appLabel != null) ...[
+              InputChip(
+                label: Text(appLabel),
+                labelStyle: _chipLabelStyle(cs, true),
+                selected: true,
+                deleteIconColor: Colors.white,
+                onPressed: () {
+                  setState(() => _showAppsView = true);
+                  _loadApps();
+                },
+                onDeleted: () {
+                  setState(
+                    () => _filters = _filters.copyWith(selectedPackages: {}),
+                  );
+                  _loadFeed(reset: true);
+                },
+              ),
+              const SizedBox(width: 8),
+            ],
+          ],
           if (isDateFilterActive)
             InputChip(
               avatar: const Icon(
@@ -1025,7 +1333,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               avatar: Icon(
                 Icons.calendar_today_rounded,
                 size: 15,
-                color: cs.onSurfaceVariant,
+                color: ns.inkSecondary,
               ),
               label: const Text('Date'),
               labelStyle: _chipLabelStyle(cs, false),
@@ -1122,7 +1430,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   Widget _buildMergedAppsView(bool isDark, ColorScheme cs) {
     final filtered = _filteredAppSummaries;
-    final cardColor = isDark ? const Color(0xFF161A26) : Colors.white;
     if (filtered.isEmpty) {
       return Center(
         child: Padding(
@@ -1158,11 +1465,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       );
     }
 
+    final ns = context.nsColors;
     return RefreshIndicator(
       onRefresh: _loadApps,
       child: ListView.builder(
         key: const PageStorageKey<String>('apps_list'),
-        padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+        padding: const EdgeInsets.fromLTRB(16, 8, 16, 96),
         itemCount: filtered.length,
         itemBuilder: (context, index) {
           final app = filtered[index];
@@ -1171,28 +1479,15 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             margin: const EdgeInsets.only(bottom: 10),
             decoration: BoxDecoration(
               borderRadius: BorderRadius.circular(20),
-              boxShadow: isDark
-                  ? null
-                  : [
-                      BoxShadow(
-                        color: const Color(0xFF0F172A).withValues(alpha: 0.04),
-                        blurRadius: 20,
-                        spreadRadius: -4,
-                        offset: const Offset(0, 6),
-                      ),
-                    ],
+              boxShadow: ns.cardShadow,
             ),
             child: Material(
-              color: selected
-                  ? cs.primaryContainer.withValues(alpha: 0.35)
-                  : cardColor,
+              color: selected ? ns.accentPrimarySoft : ns.surfaceCard,
               shape: RoundedRectangleBorder(
                 borderRadius: BorderRadius.circular(20),
                 side: BorderSide(
-                  color: selected
-                      ? cs.primary
-                      : cs.outlineVariant.withValues(alpha: isDark ? 0.85 : 0.9),
-                  width: 0.85,
+                  color: selected ? ns.borderHighlight : ns.borderHairline,
+                  width: 1,
                 ),
               ),
               clipBehavior: Clip.antiAlias,
@@ -1210,20 +1505,20 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
                     fontWeight: FontWeight.w700,
-                    color: cs.onSurface,
+                    color: ns.inkPrimary,
                   ),
                 ),
                 subtitle: Text(
                   '${app.totalCount} saved • Last ${formatRelativeOrTime(app.latestAt)}',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: TextStyle(color: cs.onSurfaceVariant),
+                  style: TextStyle(color: ns.inkSecondary),
                 ),
                 trailing: IconButton(
                   tooltip: 'Mute app',
                   icon: Icon(
                     Icons.notifications_off_outlined,
-                    color: cs.onSurfaceVariant,
+                    color: ns.inkSecondary,
                   ),
                   onPressed: () => _togglePackageIgnored(
                     app.packageName,
@@ -1243,12 +1538,14 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     ThemeData theme,
     List<String> highlightTerms,
   ) {
+    final ns = context.nsColors;
     return RefreshIndicator(
-      onRefresh: _refreshAll,
+      onRefresh: () => _refreshAll(silent: true),
       child: _loadingFeed
           ? const Center(child: CircularProgressIndicator())
           : _notifications.isEmpty
               ? ListView(
+                  padding: const EdgeInsets.only(bottom: 96),
                   children: [
                     SizedBox(
                       height: MediaQuery.of(context).size.height * 0.45,
@@ -1261,7 +1558,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                               Icon(
                                 Icons.inbox_rounded,
                                 size: 54,
-                                color: theme.colorScheme.outline,
+                                color: ns.inkTertiary,
                               ),
                               const SizedBox(height: 12),
                               Text(
@@ -1270,7 +1567,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                         ? 'No matching notifications'
                                         : 'No notifications recorded yet')
                                     : 'Enable Notification Access to begin',
-                                style: theme.textTheme.titleMedium,
+                                style: theme.textTheme.titleMedium?.copyWith(
+                                  color: ns.inkPrimary,
+                                  fontWeight: FontWeight.w700,
+                                ),
                                 textAlign: TextAlign.center,
                               ),
                               const SizedBox(height: 6),
@@ -1281,7 +1581,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                                         : 'Incoming notifications are saved locally even when you close NotiStar.')
                                     : 'Tap "Grant Access" above and enable NotiStar in Android settings.',
                                 style: theme.textTheme.bodySmall?.copyWith(
-                                  color: theme.colorScheme.onSurfaceVariant,
+                                  color: ns.inkSecondary,
                                 ),
                                 textAlign: TextAlign.center,
                               ),
@@ -1302,7 +1602,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               : ListView.builder(
                   key: const PageStorageKey<String>('feed_list'),
                   controller: _feedScrollController,
-                  padding: const EdgeInsets.only(bottom: 24),
+                  padding: const EdgeInsets.only(bottom: 96),
                   itemCount: _notifications.length + (_loadingMore ? 1 : 0),
                   itemBuilder: (context, index) {
                     if (index >= _notifications.length) {
@@ -1317,6 +1617,18 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                           _notifications[index - 1].capturedAt,
                           record.capturedAt,
                         );
+                    var dayCount = 0;
+                    if (showHeader) {
+                      for (var i = index; i < _notifications.length; i++) {
+                        if (!isSameCalendarDay(
+                          record.capturedAt,
+                          _notifications[i].capturedAt,
+                        )) {
+                          break;
+                        }
+                        dayCount++;
+                      }
+                    }
 
                     return Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
@@ -1324,11 +1636,27 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                         if (showHeader)
                           Padding(
                             padding: const EdgeInsets.fromLTRB(18, 12, 16, 4),
-                            child: Text(
-                              formatDayHeader(record.capturedAt),
-                              style: theme.textTheme.titleSmall?.copyWith(
-                                fontWeight: FontWeight.w700,
-                              ),
+                            child: Row(
+                              children: [
+                                Icon(
+                                  Icons.notifications_active_outlined,
+                                  size: 13,
+                                  color: ns.inkSecondary,
+                                ),
+                                const SizedBox(width: 6),
+                                Text(
+                                  '${formatDayHeader(record.capturedAt).toUpperCase()} • $dayCount',
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w700,
+                                    letterSpacing: 0.8,
+                                    color: ns.inkSecondary,
+                                    fontFeatures: const [
+                                      FontFeature.tabularFigures(),
+                                    ],
+                                  ),
+                                ),
+                              ],
                             ),
                           ),
                         NotificationTile(
@@ -1389,82 +1717,285 @@ class _MiniActiveTag extends StatelessWidget {
   }
 }
 
-class _StatusPill extends StatelessWidget {
-  const _StatusPill({
-    required this.status,
-    required this.captureEnabled,
+class _HeaderCircleButton extends StatelessWidget {
+  const _HeaderCircleButton({
+    required this.tooltip,
+    required this.icon,
+    required this.onTap,
+    this.active = false,
+    this.activeColor,
+    this.activeBg,
+    this.activeBorder,
+  });
+
+  final String tooltip;
+  final IconData icon;
+  final VoidCallback onTap;
+  final bool active;
+  final Color? activeColor;
+  final Color? activeBg;
+  final Color? activeBorder;
+
+  @override
+  Widget build(BuildContext context) {
+    final ns = context.nsColors;
+    return Tooltip(
+      message: tooltip,
+      child: Material(
+        color: active ? (activeBg ?? ns.accentPrimarySoft) : ns.surfaceCard,
+        shape: CircleBorder(
+          side: BorderSide(
+            color: active ? (activeBorder ?? ns.borderHighlight) : ns.borderHairline,
+            width: 1,
+          ),
+        ),
+        child: InkWell(
+          customBorder: const CircleBorder(),
+          onTap: onTap,
+          child: SizedBox(
+            width: 36,
+            height: 36,
+            child: Icon(
+              icon,
+              size: 19,
+              color: active ? (activeColor ?? ns.accentPrimary) : ns.inkSecondary,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _FloatingBottomDock extends StatelessWidget {
+  const _FloatingBottomDock({
+    required this.selectedIndex,
+    required this.onSelect,
+  });
+
+  final int selectedIndex;
+  final ValueChanged<int> onSelect;
+
+  @override
+  Widget build(BuildContext context) {
+    final ns = context.nsColors;
+    return Container(
+      margin: const EdgeInsets.symmetric(horizontal: 48),
+      constraints: const BoxConstraints(maxWidth: 320),
+      height: 62,
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(32),
+        boxShadow: ns.isDark
+            ? [
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: 0.45),
+                  blurRadius: 24,
+                  offset: const Offset(0, 8),
+                ),
+              ]
+            : const [
+                BoxShadow(
+                  color: Color(0x140F172A),
+                  blurRadius: 24,
+                  offset: Offset(0, 8),
+                ),
+              ],
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(32),
+        child: BackdropFilter(
+          filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+          child: Container(
+            decoration: BoxDecoration(
+              color: ns.surfaceElevated.withValues(alpha: ns.isDark ? 0.88 : 0.92),
+              borderRadius: BorderRadius.circular(32),
+              border: Border.all(color: ns.borderHairline, width: 1),
+            ),
+            child: Row(
+              children: [
+                Expanded(
+                  child: _DockTabItem(
+                    label: 'Feed',
+                    icon: Icons.inbox_outlined,
+                    selectedIcon: Icons.inbox_rounded,
+                    selected: selectedIndex == 0,
+                    onTap: () => onSelect(0),
+                  ),
+                ),
+                Expanded(
+                  child: _DockTabItem(
+                    label: 'Screen Time',
+                    icon: Icons.donut_large_outlined,
+                    selectedIcon: Icons.donut_large_rounded,
+                    selected: selectedIndex == 1,
+                    onTap: () => onSelect(1),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _DockTabItem extends StatelessWidget {
+  const _DockTabItem({
+    required this.label,
+    required this.icon,
+    required this.selectedIcon,
+    required this.selected,
     required this.onTap,
   });
 
-  final ServiceStatus status;
-  final bool captureEnabled;
+  final String label;
+  final IconData icon;
+  final IconData selectedIcon;
+  final bool selected;
   final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final ns = context.nsColors;
+    final activeColor = ns.accentPrimary;
+    final fgColor = selected ? activeColor : ns.inkSecondary;
+
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(32),
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          AnimatedContainer(
+            duration: const Duration(milliseconds: 180),
+            width: selected ? 34 : 0,
+            height: 2.5,
+            decoration: BoxDecoration(
+              color: selected ? activeColor : Colors.transparent,
+              borderRadius: BorderRadius.circular(999),
+              boxShadow: selected && ns.isDark
+                  ? [
+                      BoxShadow(
+                        color: ns.accentGlow,
+                        blurRadius: 8,
+                      ),
+                    ]
+                  : null,
+            ),
+          ),
+          const SizedBox(height: 5),
+          Icon(selected ? selectedIcon : icon, size: 21, color: fgColor),
+          const SizedBox(height: 2),
+          Text(
+            label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: 11,
+              fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+              color: fgColor,
+            ),
+          ),
+          const SizedBox(height: 2),
+          AnimatedContainer(
+            duration: const Duration(milliseconds: 180),
+            width: selected ? 4 : 0,
+            height: 4,
+            decoration: BoxDecoration(
+              color: selected ? activeColor : Colors.transparent,
+              shape: BoxShape.circle,
+              boxShadow: selected && ns.isDark
+                  ? [
+                      BoxShadow(
+                        color: ns.accentGlow,
+                        blurRadius: 6,
+                      ),
+                    ]
+                  : null,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _StatusPill extends StatelessWidget {
+  const _StatusPill({
+    required this.status,
+    required this.captureEnabled,
+  });
+
+  final ServiceStatus status;
+  final bool captureEnabled;
+
+  @override
+  Widget build(BuildContext context) {
+    final ns = context.nsColors;
     final Color fgColor;
     final Color bgColor;
     final Color borderColor;
     final String label;
 
     if (!status.notificationAccessGranted) {
-      fgColor = isDark ? Colors.red.shade300 : const Color(0xFFB3261E);
-      bgColor = isDark
-          ? Colors.red.withValues(alpha: 0.16)
-          : const Color(0xFFFDECEC);
-      borderColor = fgColor.withValues(alpha: 0.35);
+      fgColor = ns.redInk;
+      bgColor = ns.redBg;
+      borderColor = ns.redBorder;
       label = 'Setup needed';
     } else if (!captureEnabled) {
-      fgColor = isDark ? Colors.orange.shade300 : const Color(0xFFA95800);
-      bgColor = isDark
-          ? Colors.orange.withValues(alpha: 0.16)
-          : const Color(0xFFFFF3E0);
-      borderColor = fgColor.withValues(alpha: 0.35);
+      fgColor = ns.amberInk;
+      bgColor = ns.amberBg;
+      borderColor = ns.amberBorder;
       label = 'Paused';
     } else if (status.listenerConnected) {
-      fgColor = isDark ? Colors.green.shade300 : const Color(0xFF1E7E45);
-      bgColor = isDark ? const Color(0xFF142A1E) : const Color(0xFFE7F6EC);
-      borderColor = fgColor.withValues(alpha: 0.35);
+      fgColor = ns.greenInk;
+      bgColor = ns.greenBg;
+      borderColor = ns.greenBorder;
       label = 'Listening';
     } else {
-      fgColor = isDark ? Colors.orange.shade300 : const Color(0xFFA95800);
-      bgColor = isDark
-          ? Colors.orange.withValues(alpha: 0.16)
-          : const Color(0xFFFFF3E0);
-      borderColor = fgColor.withValues(alpha: 0.35);
+      fgColor = ns.amberInk;
+      bgColor = ns.amberBg;
+      borderColor = ns.amberBorder;
       label = 'Rebinding';
     }
 
-    return InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(20),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-        decoration: BoxDecoration(
-          color: bgColor,
-          borderRadius: BorderRadius.circular(20),
-          border: Border.all(color: borderColor),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Container(
-              width: 7,
-              height: 7,
-              decoration: BoxDecoration(color: fgColor, shape: BoxShape.circle),
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+      decoration: BoxDecoration(
+        color: bgColor,
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: borderColor, width: 1),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Container(
+            width: 7,
+            height: 7,
+            decoration: BoxDecoration(
+              color: fgColor,
+              shape: BoxShape.circle,
+              boxShadow: ns.isDark
+                  ? [
+                      BoxShadow(
+                        color: fgColor.withValues(alpha: 0.65),
+                        blurRadius: 6,
+                      ),
+                    ]
+                  : null,
             ),
-            const SizedBox(width: 6),
-            Text(
-              label,
-              style: TextStyle(
-                color: fgColor,
-                fontSize: 12,
-                fontWeight: FontWeight.w700,
-              ),
+          ),
+          const SizedBox(width: 6),
+          Text(
+            label,
+            style: TextStyle(
+              color: fgColor,
+              fontSize: 12,
+              fontWeight: FontWeight.w700,
             ),
-          ],
-        ),
+          ),
+        ],
       ),
     );
   }
@@ -1473,11 +2004,9 @@ class _StatusPill extends StatelessWidget {
 class _SetupBanner extends StatelessWidget {
   const _SetupBanner({
     required this.onGrantPressed,
-    required this.onChecklistPressed,
   });
 
   final VoidCallback onGrantPressed;
-  final VoidCallback onChecklistPressed;
 
   @override
   Widget build(BuildContext context) {
@@ -1516,18 +2045,9 @@ class _SetupBanner extends StatelessWidget {
                 ),
           ),
           const SizedBox(height: 10),
-          Row(
-            children: [
-              FilledButton(
-                onPressed: onGrantPressed,
-                child: const Text('Grant Access'),
-              ),
-              const SizedBox(width: 8),
-              TextButton(
-                onPressed: onChecklistPressed,
-                child: const Text('Health Checklist'),
-              ),
-            ],
+          FilledButton(
+            onPressed: onGrantPressed,
+            child: const Text('Grant Access'),
           ),
         ],
       ),

@@ -678,6 +678,9 @@ class NotificationDatabaseHelper private constructor(context: Context) :
             args.addAll(targetPackages)
         }
         when (filterMode) {
+            "no_ongoing" -> {
+                whereClauses.add("($COL_IS_ONGOING = 0 OR ${callMatchSql()})")
+            }
             "system_ui" -> {
                 whereClauses.add("$COL_PACKAGE_NAME IN ('com.android.systemui', 'android')")
             }
@@ -945,13 +948,37 @@ class NotificationDatabaseHelper private constructor(context: Context) :
     fun saveScreenTimeSnapshot(
         sessions: List<ScreenSessionRecord>,
         unlocks: List<Long>,
+        minEndAtMs: Long = 0L,
+        replaceFromStartAtMs: Long = 0L,
     ) {
-        if (sessions.isEmpty() && unlocks.isEmpty()) return
+        val sessionsToWrite = when {
+            replaceFromStartAtMs > 0L -> sessions.filter {
+                it.durationMs >= 1000L &&
+                    it.endAt > it.startAt &&
+                    (it.startAt >= replaceFromStartAtMs || it.endAt >= replaceFromStartAtMs)
+            }
+            minEndAtMs > 0L -> sessions.filter {
+                it.durationMs >= 1000L && it.endAt > it.startAt && it.endAt >= minEndAtMs
+            }
+            else -> sessions.filter { it.durationMs >= 1000L && it.endAt > it.startAt }
+        }
+        val unlocksToWrite = if (minEndAtMs > 0L) {
+            unlocks.filter { it >= minEndAtMs }
+        } else {
+            unlocks
+        }
+        if (replaceFromStartAtMs <= 0L && sessionsToWrite.isEmpty() && unlocksToWrite.isEmpty()) return
         val db = writableDatabase
         db.beginTransaction()
         try {
-            for (s in sessions) {
-                if (s.durationMs < 1000L || s.endAt <= s.startAt) continue
+            if (replaceFromStartAtMs > 0L) {
+                db.delete(
+                    TABLE_SCREEN_SESSIONS,
+                    "$COL_START_AT >= ?",
+                    arrayOf(replaceFromStartAtMs.toString())
+                )
+            }
+            for (s in sessionsToWrite) {
                 val values = ContentValues().apply {
                     put(COL_PACKAGE_NAME, s.packageName)
                     put(COL_APP_NAME, s.appName)
@@ -966,7 +993,7 @@ class NotificationDatabaseHelper private constructor(context: Context) :
                     SQLiteDatabase.CONFLICT_REPLACE
                 )
             }
-            for (ts in unlocks) {
+            for (ts in unlocksToWrite) {
                 val values = ContentValues().apply {
                     put(COL_UNLOCKED_AT, ts)
                 }

@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../theme/notistar_theme.dart';
 import '../utils/formatters.dart';
 
 class DateFilterSelection {
@@ -286,11 +287,11 @@ class _DateFilterSheetState extends State<DateFilterSheet> {
               const SizedBox(height: 12),
               Container(
                 decoration: BoxDecoration(
-                  color: isDark ? const Color(0xFF1A1F2E) : const Color(0xFFFAFBFD),
+                  color: context.nsColors.surfaceInput,
                   borderRadius: BorderRadius.circular(20),
                   border: Border.all(
-                    color: cs.outlineVariant.withValues(alpha: isDark ? 0.85 : 0.9),
-                    width: 0.85,
+                    color: context.nsColors.borderHairline,
+                    width: 1,
                   ),
                 ),
                 child: Theme(
@@ -315,44 +316,67 @@ class _DateFilterSheetState extends State<DateFilterSheet> {
                     child: OutlinedButton(
                       style: OutlinedButton.styleFrom(
                         minimumSize: const Size.fromHeight(48),
+                        backgroundColor: context.nsColors.surfaceInput,
+                        foregroundColor: context.nsColors.inkPrimary,
                         shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(14),
+                          borderRadius: BorderRadius.circular(999),
                         ),
-                        side: BorderSide(color: cs.outlineVariant),
+                        side: BorderSide(color: context.nsColors.borderHairline),
                       ),
                       onPressed: () => Navigator.of(context).pop(),
-                      child: const Text('Cancel'),
+                      child: const Text(
+                        'Cancel',
+                        style: TextStyle(fontWeight: FontWeight.w700),
+                      ),
                     ),
                   ),
                   const SizedBox(width: 10),
                   Expanded(
                     flex: 2,
-                    child: FilledButton(
-                      style: FilledButton.styleFrom(
-                        minimumSize: const Size.fromHeight(48),
-                        backgroundColor: cs.primary,
-                        foregroundColor: Colors.white,
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(14),
-                        ),
-                      ),
-                      onPressed: () {
-                        final range = _isRangeMode
-                            ? DateTimeRange(start: _rangeStart, end: _rangeEnd)
-                            : DateTimeRange(start: _singleDate, end: _singleDate);
-                        Navigator.of(context).pop(
-                          DateFilterSelection(
-                            timePreset: 'custom',
-                            customRange: range,
+                    child: Container(
+                      height: 48,
+                      decoration: BoxDecoration(
+                        gradient: context.nsColors.primaryCtaGradient,
+                        borderRadius: BorderRadius.circular(999),
+                        boxShadow: [
+                          BoxShadow(
+                            color: context.nsColors.accentGlow,
+                            blurRadius: 12,
+                            offset: const Offset(0, 4),
                           ),
-                        );
-                      },
-                      child: Text(
-                        _isRangeMode
-                            ? 'Apply ${_formatShortDate(_rangeStart)} – ${_formatShortDate(_rangeEnd)}'
-                            : 'Show ${_formatShortDate(_singleDate)}',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
+                        ],
+                      ),
+                      child: Material(
+                        color: Colors.transparent,
+                        borderRadius: BorderRadius.circular(999),
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(999),
+                          onTap: () {
+                            final range = _isRangeMode
+                                ? DateTimeRange(start: _rangeStart, end: _rangeEnd)
+                                : DateTimeRange(start: _singleDate, end: _singleDate);
+                            Navigator.of(context).pop(
+                              DateFilterSelection(
+                                timePreset: 'custom',
+                                customRange: range,
+                              ),
+                            );
+                          },
+                          child: Center(
+                            child: Text(
+                              _isRangeMode
+                                  ? 'Apply ${_formatShortDate(_rangeStart)} – ${_formatShortDate(_rangeEnd)}'
+                                  : 'Show ${_formatShortDate(_singleDate)}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontWeight: FontWeight.w700,
+                                fontSize: 14,
+                              ),
+                            ),
+                          ),
+                        ),
                       ),
                     ),
                   ),

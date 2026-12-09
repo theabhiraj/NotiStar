@@ -4,7 +4,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../models/notification_models.dart';
+import '../screens/app_limits_screen.dart';
 import '../services/notistar_bridge.dart';
+import '../theme/notistar_theme.dart';
 import '../utils/formatters.dart';
 import 'app_icon_avatar.dart';
 
@@ -42,6 +44,8 @@ class ScreenTimeTab extends StatefulWidget {
 
 class _ScreenTimeTabState extends State<ScreenTimeTab> {
   _AppUsageSort _sort = _AppUsageSort.time;
+  bool _showUsageHelp = false;
+  bool _showDevAdbHint = false;
 
   static const _tabular = [FontFeature.tabularFigures()];
 
@@ -121,25 +125,29 @@ class _ScreenTimeTabState extends State<ScreenTimeTab> {
     return formatScreenTimeMs(durationMs);
   }
 
-  BoxDecoration _cardDecoration(ColorScheme cs, bool isDark) {
-    return BoxDecoration(
-      color: cs.surface,
-      borderRadius: BorderRadius.circular(20),
-      border: Border.all(
-        color: cs.outlineVariant.withValues(alpha: isDark ? 0.85 : 0.9),
-        width: 0.85,
-      ),
-      boxShadow: isDark
-          ? null
-          : [
-              BoxShadow(
-                color: const Color(0xFF0F172A).withValues(alpha: 0.04),
-                blurRadius: 20,
-                spreadRadius: -4,
-                offset: const Offset(0, 6),
-              ),
-            ],
+  BoxDecoration _cardDecoration(
+    ColorScheme cs,
+    bool isDark, {
+    double radius = 20,
+    bool highlighted = false,
+  }) {
+    return context.nsColors.cardDecoration(
+      radius: radius,
+      highlighted: highlighted,
     );
+  }
+
+  Future<void> _openAppLimitsScreen(BuildContext context) async {
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(
+        builder: (_) => AppLimitsScreen(
+          api: widget.api,
+          initialReport: widget.report,
+          onChanged: widget.onRefresh,
+        ),
+      ),
+    );
+    await widget.onRefresh();
   }
 
   Future<void> _pickAnyDate(BuildContext context) async {
@@ -152,18 +160,203 @@ class _ScreenTimeTabState extends State<ScreenTimeTab> {
     final normFirst = DateTime(rawFirst.year, rawFirst.month, rawFirst.day);
     final firstDate = normFirst.isAfter(today) ? today : normFirst;
 
-    var initial = widget.report.dayStartMs > 0
+    var selectedDate = widget.report.dayStartMs > 0
         ? DateTime.fromMillisecondsSinceEpoch(widget.report.dayStartMs)
         : today;
-    initial = DateTime(initial.year, initial.month, initial.day);
-    if (initial.isAfter(today)) initial = today;
-    if (initial.isBefore(firstDate)) initial = firstDate;
+    selectedDate =
+        DateTime(selectedDate.year, selectedDate.month, selectedDate.day);
+    if (selectedDate.isAfter(today)) selectedDate = today;
+    if (selectedDate.isBefore(firstDate)) selectedDate = firstDate;
 
-    final picked = await showDatePicker(
+    final picked = await showModalBottomSheet<DateTime>(
       context: context,
-      initialDate: initial,
-      firstDate: firstDate,
-      lastDate: today,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setSheetState) {
+          final theme = Theme.of(ctx);
+          final cs = theme.colorScheme;
+          final ns = ctx.nsColors;
+
+          void jumpDaysAgo(int days) {
+            final target = today.subtract(Duration(days: days));
+            Navigator.of(ctx).pop(target.isBefore(firstDate) ? firstDate : target);
+          }
+
+          return SafeArea(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.fromLTRB(18, 12, 18, 20),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Center(
+                    child: Container(
+                      width: 36,
+                      height: 4,
+                      decoration: BoxDecoration(
+                        color: ns.borderHighlight,
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                  Row(
+                    children: [
+                      Container(
+                        width: 36,
+                        height: 36,
+                        decoration: BoxDecoration(
+                          color: ns.accentPrimarySoft,
+                          borderRadius: BorderRadius.circular(11),
+                        ),
+                        child: Icon(
+                          Icons.calendar_month_rounded,
+                          size: 20,
+                          color: ns.accentPrimary,
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              'Select Day',
+                              style: TextStyle(
+                                fontSize: 16,
+                                fontWeight: FontWeight.w700,
+                                color: ns.inkPrimary,
+                              ),
+                            ),
+                            Text(
+                              'View screen time, unlocks & app sessions for any day',
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                color: ns.inkSecondary,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 14),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      for (final q in const [
+                        (label: 'Today', days: 0),
+                        (label: 'Yesterday', days: 1),
+                        (label: '2 days ago', days: 2),
+                      ])
+                        ChoiceChip(
+                          label: Text(q.label),
+                          selected: selectedDate ==
+                              today.subtract(Duration(days: q.days)),
+                          labelStyle: TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w600,
+                            color: selectedDate ==
+                                    today.subtract(Duration(days: q.days))
+                                ? Colors.white
+                                : ns.inkPrimary,
+                          ),
+                          onSelected: (_) => jumpDaysAgo(q.days),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  Container(
+                    decoration: BoxDecoration(
+                      color: ns.surfaceInput,
+                      borderRadius: BorderRadius.circular(20),
+                      border: Border.all(color: ns.borderHairline, width: 1),
+                    ),
+                    child: Theme(
+                      data: theme.copyWith(
+                        colorScheme: cs.copyWith(surface: Colors.transparent),
+                      ),
+                      child: CalendarDatePicker(
+                        key: ValueKey<int>(selectedDate.millisecondsSinceEpoch),
+                        initialDate: selectedDate,
+                        firstDate: firstDate,
+                        lastDate: today,
+                        onDateChanged: (d) =>
+                            setSheetState(() => selectedDate = d),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: OutlinedButton(
+                          style: OutlinedButton.styleFrom(
+                            minimumSize: const Size.fromHeight(48),
+                            backgroundColor: ns.surfaceInput,
+                            foregroundColor: ns.inkPrimary,
+                            side: BorderSide(color: ns.borderHairline),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(999),
+                            ),
+                          ),
+                          onPressed: () => Navigator.of(ctx).pop(),
+                          child: const Text(
+                            'Cancel',
+                            style: TextStyle(fontWeight: FontWeight.w700),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        flex: 2,
+                        child: Container(
+                          height: 48,
+                          decoration: BoxDecoration(
+                            gradient: ns.primaryCtaGradient,
+                            borderRadius: BorderRadius.circular(999),
+                            boxShadow: [
+                              BoxShadow(
+                                color: ns.accentGlow,
+                                blurRadius: 12,
+                                offset: const Offset(0, 4),
+                              ),
+                            ],
+                          ),
+                          child: Material(
+                            color: Colors.transparent,
+                            borderRadius: BorderRadius.circular(999),
+                            child: InkWell(
+                              borderRadius: BorderRadius.circular(999),
+                              onTap: () => Navigator.of(ctx).pop(selectedDate),
+                              child: Center(
+                                child: Text(
+                                  selectedDate == today
+                                      ? 'Show Today'
+                                      : 'Show ${formatDayHeader(selectedDate.millisecondsSinceEpoch)}',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontWeight: FontWeight.w700,
+                                    fontSize: 14,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
     );
     if (picked == null) return;
     widget.onSelectDateMs(
@@ -208,7 +401,12 @@ class _ScreenTimeTabState extends State<ScreenTimeTab> {
     }
 
     final slices = <_RingSlice>[];
-    if (totalMs > 0) {
+    final sumAppMs = timeSortedApps.fold<int>(
+      0,
+      (sum, a) => sum + (a.durationMs > 0 ? a.durationMs : 0),
+    );
+    final ringDenomMs = math.max(totalMs, sumAppMs);
+    if (ringDenomMs > 0) {
       final topCount = math.min(5, timeSortedApps.length);
       var usedSliceMs = 0;
       for (var i = 0; i < topCount; i++) {
@@ -217,15 +415,15 @@ class _ScreenTimeTabState extends State<ScreenTimeTab> {
         usedSliceMs += app.durationMs;
         slices.add(_RingSlice(
           label: app.appName,
-          fraction: app.durationMs / totalMs,
+          fraction: app.durationMs / ringDenomMs,
           color: _colorForIndex(i, isDark),
         ));
       }
-      final otherMs = totalMs - usedSliceMs;
+      final otherMs = ringDenomMs - usedSliceMs;
       if (otherMs > 0) {
         slices.add(_RingSlice(
           label: 'Other',
-          fraction: otherMs / totalMs,
+          fraction: otherMs / ringDenomMs,
           color: _colorForIndex(5, isDark),
         ));
       }
@@ -233,12 +431,13 @@ class _ScreenTimeTabState extends State<ScreenTimeTab> {
 
     final sortedApps = _sortedApps();
     final hasAnyAppLimits = report.apps.any((a) => a.goalMinutes > 0);
+    final ns = context.nsColors;
 
     return RefreshIndicator(
       onRefresh: widget.onRefresh,
       child: ListView(
         key: const PageStorageKey<String>('screen_time_list'),
-        padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
+        padding: const EdgeInsets.fromLTRB(16, 8, 16, 96),
         children: [
           _buildHeroCard(
             context: context,
@@ -251,29 +450,38 @@ class _ScreenTimeTabState extends State<ScreenTimeTab> {
           ),
           const SizedBox(height: 12),
           _buildMetricsRow(context, theme, cs, isDark),
+          const SizedBox(height: 10),
+          _buildScreenHabitsRow(context, theme, cs, isDark),
+          const SizedBox(height: 12),
+          _buildGoalsAndLimitsCard(context, ns),
           if (hasAnyAppLimits && !report.appBlockerEnabled) ...[
-            const SizedBox(height: 12),
+            const SizedBox(height: 10),
             _buildAppGuardBanner(theme, cs, isDark),
           ],
           const SizedBox(height: 12),
           _buildFocusInsightsCard(theme, cs, isDark),
-          const SizedBox(height: 16),
+          const SizedBox(height: 18),
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 2),
             child: Row(
               children: [
                 Text(
-                  'App Usage',
-                  style: theme.textTheme.titleSmall?.copyWith(
+                  'APP USAGE',
+                  style: TextStyle(
+                    fontSize: 11,
                     fontWeight: FontWeight.w700,
-                    letterSpacing: -0.1,
+                    letterSpacing: 0.8,
+                    color: ns.inkSecondary,
                   ),
                 ),
                 const SizedBox(width: 6),
                 Text(
-                  '(${sortedApps.length})',
-                  style: theme.textTheme.labelMedium?.copyWith(
-                    color: cs.onSurfaceVariant,
+                  '• ${sortedApps.length}',
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 0.5,
+                    color: ns.inkTertiary,
                     fontFeatures: _tabular,
                   ),
                 ),
@@ -298,7 +506,7 @@ class _ScreenTimeTabState extends State<ScreenTimeTab> {
               ],
             ),
           ),
-          const SizedBox(height: 8),
+          const SizedBox(height: 10),
           if (sortedApps.isEmpty)
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 28),
@@ -308,13 +516,13 @@ class _ScreenTimeTabState extends State<ScreenTimeTab> {
                   Icon(
                     Icons.hourglass_empty_rounded,
                     size: 36,
-                    color: cs.onSurfaceVariant.withValues(alpha: 0.7),
+                    color: ns.inkTertiary,
                   ),
                   const SizedBox(height: 10),
                   Text(
                     'No foreground app usage recorded for ${_selectedDayTitle().toLowerCase()}',
                     style: theme.textTheme.bodyMedium?.copyWith(
-                      color: cs.onSurfaceVariant,
+                      color: ns.inkSecondary,
                     ),
                     textAlign: TextAlign.center,
                   ),
@@ -322,13 +530,14 @@ class _ScreenTimeTabState extends State<ScreenTimeTab> {
               ),
             )
           else
-            Container(
-              decoration: _cardDecoration(cs, isDark),
-              clipBehavior: Clip.antiAlias,
-              child: Column(
-                children: [
-                  for (var i = 0; i < sortedApps.length; i++) ...[
-                    _buildAppUsageRow(
+            Column(
+              children: [
+                for (var i = 0; i < sortedApps.length; i++)
+                  Container(
+                    margin: const EdgeInsets.only(bottom: 10),
+                    decoration: _cardDecoration(cs, isDark, radius: 20),
+                    clipBehavior: Clip.antiAlias,
+                    child: _buildAppUsageRow(
                       context: context,
                       theme: theme,
                       cs: cs,
@@ -338,18 +547,125 @@ class _ScreenTimeTabState extends State<ScreenTimeTab> {
                           _colorForIndex(5, isDark),
                       totalMs: totalMs,
                     ),
-                    if (i != sortedApps.length - 1)
-                      Divider(
-                        height: 1,
-                        indent: 66,
-                        endIndent: 16,
-                        color: cs.outlineVariant.withValues(alpha: 0.65),
-                      ),
-                  ],
-                ],
-              ),
+                  ),
+              ],
             ),
         ],
+      ),
+    );
+  }
+
+  Widget _buildGoalsAndLimitsCard(BuildContext context, NotiStarColors ns) {
+    final limitedCount = widget.report.apps.where((a) => a.goalMinutes > 0).length;
+    final hasGoal = widget.report.dailyGoalMinutes > 0;
+    final subtitleParts = <String>[
+      if (limitedCount > 0)
+        '$limitedCount app ${limitedCount == 1 ? "limit" : "limits"} active'
+      else
+        'Set daily app limits',
+      if (hasGoal)
+        'Goal ${formatScreenTimeMs(widget.report.dailyGoalMinutes * 60000)}',
+      if (widget.report.appBlockerEnabled) 'Guard active',
+    ];
+
+    return Container(
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(20),
+        boxShadow: ns.cardShadow,
+      ),
+      child: Material(
+        color: ns.surfaceCard,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(20),
+          side: BorderSide(color: ns.borderHairline, width: 1),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: () => _openAppLimitsScreen(context),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(14, 13, 12, 13),
+            child: Row(
+              children: [
+                Container(
+                  width: 38,
+                  height: 38,
+                  decoration: BoxDecoration(
+                    color: widget.report.appBlockerEnabled
+                        ? ns.greenBg
+                        : ns.accentPrimarySoft,
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Icon(
+                    widget.report.appBlockerEnabled
+                        ? Icons.verified_user_rounded
+                        : Icons.tune_rounded,
+                    size: 19,
+                    color: widget.report.appBlockerEnabled
+                        ? ns.greenInk
+                        : ns.accentPrimary,
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'Goals & App Limits',
+                        style: TextStyle(
+                          fontSize: 14.5,
+                          fontWeight: FontWeight.w700,
+                          color: ns.inkPrimary,
+                        ),
+                      ),
+                      const SizedBox(height: 1),
+                      Text(
+                        subtitleParts.join(' • '),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: ns.inkSecondary,
+                          fontFeatures: _tabular,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 5,
+                  ),
+                  decoration: BoxDecoration(
+                    color: ns.surfaceInput,
+                    borderRadius: BorderRadius.circular(999),
+                    border: Border.all(color: ns.borderHairline),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        'Manage',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                          color: ns.accentPrimary,
+                        ),
+                      ),
+                      const SizedBox(width: 2),
+                      Icon(
+                        Icons.chevron_right_rounded,
+                        size: 16,
+                        color: ns.accentPrimary,
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }
@@ -495,116 +811,137 @@ class _ScreenTimeTabState extends State<ScreenTimeTab> {
                 borderRadius: BorderRadius.circular(14),
               ),
             ),
-            onPressed: widget.onRequestUsageAccess,
+            onPressed: () {
+              setState(() => _showUsageHelp = true);
+              widget.onRequestUsageAccess();
+            },
             icon: const Icon(Icons.lock_open_rounded, size: 18),
             label: const Text(
               'Enable Usage Access',
               style: TextStyle(fontWeight: FontWeight.w700),
             ),
           ),
-          const SizedBox(height: 14),
-          Container(
-            padding: const EdgeInsets.all(14),
-            decoration: BoxDecoration(
-              color: cs.surfaceContainerHighest,
-              borderRadius: BorderRadius.circular(14),
-              border: Border.all(
-                color: cs.outlineVariant.withValues(alpha: isDark ? 0.7 : 0.85),
-                width: 0.85,
+          const SizedBox(height: 10),
+          InkWell(
+            onTap: () => setState(() => _showUsageHelp = !_showUsageHelp),
+            borderRadius: BorderRadius.circular(12),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8),
+              child: Row(
+                children: [
+                  Icon(
+                    _showUsageHelp
+                        ? Icons.expand_less_rounded
+                        : Icons.help_outline_rounded,
+                    size: 17,
+                    color: cs.onSurfaceVariant,
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      'Toggle disabled ("Restricted setting")? How to unlock',
+                      style: theme.textTheme.labelMedium?.copyWith(
+                        fontWeight: FontWeight.w600,
+                        color: cs.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+                ],
               ),
             ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    Icon(
-                      Icons.info_outline_rounded,
-                      size: 16,
-                      color: cs.primary,
-                    ),
-                    const SizedBox(width: 6),
-                    Expanded(
-                      child: Text(
-                        'Toggle greyed out ("Restricted setting")?',
-                        style: theme.textTheme.labelMedium?.copyWith(
-                          fontWeight: FontWeight.w700,
-                          color: cs.onSurface,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 10),
-                const _StepHintRow(
-                  step: '1',
-                  text: 'Tap Enable Usage Access, then tap the greyed toggle once',
-                ),
-                const SizedBox(height: 6),
-                const _StepHintRow(
-                  step: '2',
-                  text: 'Tap Open App Info → ⋮ (top right) → Allow restricted settings',
-                ),
-                const SizedBox(height: 6),
-                const _StepHintRow(
-                  step: '3',
-                  text: 'Return to Usage Access and switch NotiStar ON',
-                ),
-                const SizedBox(height: 12),
-                Row(
-                  children: [
-                    Expanded(
-                      child: OutlinedButton.icon(
-                        style: OutlinedButton.styleFrom(
-                          minimumSize: const Size.fromHeight(40),
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(12),
-                          ),
-                          side: BorderSide(color: cs.outlineVariant),
-                        ),
-                        onPressed: () {
-                          widget.api.openAppDetailsSettings();
-                        },
-                        icon: const Icon(Icons.tune_rounded, size: 16),
-                        label: const Text(
-                          'Open App Info',
-                          style: TextStyle(fontWeight: FontWeight.w600),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: OutlinedButton.icon(
-                        style: OutlinedButton.styleFrom(
-                          minimumSize: const Size.fromHeight(40),
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(12),
-                          ),
-                          side: BorderSide(color: cs.outlineVariant),
-                        ),
-                        onPressed: () async {
-                          const cmd =
-                              'adb shell appops set com.abhiraj.notistar ACCESS_RESTRICTED_SETTINGS allow && adb shell appops set com.abhiraj.notistar GET_USAGE_STATS allow';
-                          await Clipboard.setData(const ClipboardData(text: cmd));
-                          if (!context.mounted) return;
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            const SnackBar(
-                              content: Text('Copied ADB unlock command'),
-                            ),
-                          );
-                        },
-                        icon: const Icon(Icons.terminal_rounded, size: 16),
-                        label: const Text(
-                          'Copy ADB Fix',
-                          style: TextStyle(fontWeight: FontWeight.w600),
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ],
-            ),
           ),
+          if (_showUsageHelp) ...[
+            const SizedBox(height: 6),
+            Container(
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: cs.surfaceContainerHighest,
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(
+                  color: cs.outlineVariant.withValues(alpha: isDark ? 0.7 : 0.85),
+                  width: 0.85,
+                ),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const _StepHintRow(
+                    step: '1',
+                    text: 'Tap Enable Usage Access above, then tap the greyed toggle once',
+                  ),
+                  const SizedBox(height: 6),
+                  const _StepHintRow(
+                    step: '2',
+                    text: 'Tap Open App Info below → ⋮ (top right) → Allow restricted settings',
+                  ),
+                  const SizedBox(height: 6),
+                  const _StepHintRow(
+                    step: '3',
+                    text: 'Return to Usage Access and switch NotiStar ON',
+                  ),
+                  const SizedBox(height: 12),
+                  OutlinedButton.icon(
+                    style: OutlinedButton.styleFrom(
+                      minimumSize: const Size.fromHeight(42),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      side: BorderSide(color: cs.outlineVariant),
+                    ),
+                    onPressed: () {
+                      widget.api.openAppDetailsSettings();
+                    },
+                    icon: const Icon(Icons.tune_rounded, size: 16),
+                    label: const Text(
+                      'Open App Info',
+                      style: TextStyle(fontWeight: FontWeight.w600),
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Center(
+                    child: TextButton(
+                      onPressed: () =>
+                          setState(() => _showDevAdbHint = !_showDevAdbHint),
+                      child: Text(
+                        _showDevAdbHint
+                            ? 'Hide ADB command'
+                            : 'Developer / ADB shortcut',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: cs.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                  ),
+                  if (_showDevAdbHint)
+                    OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(
+                        minimumSize: const Size.fromHeight(38),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                      ),
+                      onPressed: () async {
+                        const cmd =
+                            'adb shell appops set com.abhiraj.notistar ACCESS_RESTRICTED_SETTINGS allow && adb shell appops set com.abhiraj.notistar GET_USAGE_STATS allow';
+                        await Clipboard.setData(const ClipboardData(text: cmd));
+                        if (!context.mounted) return;
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(
+                            content: Text('Copied ADB unlock command'),
+                          ),
+                        );
+                      },
+                      icon: const Icon(Icons.terminal_rounded, size: 15),
+                      label: const Text(
+                        'Copy ADB Fix',
+                        style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ],
         ],
       ),
     );
@@ -619,16 +956,15 @@ class _ScreenTimeTabState extends State<ScreenTimeTab> {
     required int avgMs,
     required int deltaMs,
   }) {
+    final ns = context.nsColors;
     final report = widget.report;
     final dayTitle = _selectedDayTitle();
     final hasAvg = avgMs > 0 && deltaMs.abs() >= 60000;
     final isDown = deltaMs < 0;
-    final deltaColor = isDown
-        ? (isDark ? Colors.green.shade300 : const Color(0xFF1E7E45))
-        : (isDark ? Colors.amber.shade300 : const Color(0xFFB45309));
-    final deltaBg = isDown
-        ? (isDark ? const Color(0xFF142A1E) : const Color(0xFFE7F6EC))
-        : (isDark ? const Color(0xFF2B2112) : const Color(0xFFFEF3C7));
+    final pctDiff = avgMs > 0 ? ((deltaMs.abs() * 100) / avgMs).round() : 0;
+    final deltaColor = isDown ? ns.greenInk : ns.amberInk;
+    final deltaBg = isDown ? ns.greenBg : ns.amberBg;
+    final deltaBorder = isDown ? ns.greenBorder : ns.amberBorder;
 
     final goalMs = report.dailyGoalMinutes * 60000;
     final hasGoal = report.dailyGoalMinutes > 0;
@@ -645,43 +981,62 @@ class _ScreenTimeTabState extends State<ScreenTimeTab> {
     );
 
     return Container(
-      padding: const EdgeInsets.fromLTRB(18, 16, 18, 16),
-      decoration: _cardDecoration(cs, isDark),
+      padding: const EdgeInsets.fromLTRB(16, 16, 16, 16),
+      decoration: _cardDecoration(cs, isDark, radius: 24, highlighted: true),
       child: Column(
         children: [
           Row(
             children: [
+              IconButton(
+                tooltip: 'Previous day',
+                visualDensity: VisualDensity.compact,
+                constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                padding: EdgeInsets.zero,
+                icon: Icon(
+                  Icons.chevron_left_rounded,
+                  size: 20,
+                  color: ns.inkSecondary,
+                ),
+                onPressed: () =>
+                    widget.onSelectDayOffset(widget.selectedDayOffset + 1),
+              ),
               Expanded(
                 child: InkWell(
                   onTap: () => _pickAnyDate(context),
                   borderRadius: BorderRadius.circular(10),
                   child: Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 2),
+                    padding: const EdgeInsets.symmetric(vertical: 2, horizontal: 2),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Row(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            Text(
-                              dayTitle,
-                              style: theme.textTheme.titleMedium?.copyWith(
-                                fontWeight: FontWeight.w800,
-                                letterSpacing: -0.2,
+                            Flexible(
+                              child: Text(
+                                dayTitle,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.textTheme.titleMedium?.copyWith(
+                                  fontWeight: FontWeight.w800,
+                                  letterSpacing: -0.2,
+                                  color: ns.inkPrimary,
+                                ),
                               ),
                             ),
-                            const SizedBox(width: 4),
+                            const SizedBox(width: 5),
                             Icon(
                               Icons.calendar_today_rounded,
-                              size: 14,
-                              color: cs.primary,
+                              size: 13.5,
+                              color: ns.accentPrimary,
                             ),
                           ],
                         ),
                         Text(
                           'Daily overview',
-                          style: theme.textTheme.bodySmall?.copyWith(
-                            color: cs.onSurfaceVariant,
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            color: ns.inkSecondary,
                           ),
                         ),
                       ],
@@ -689,42 +1044,33 @@ class _ScreenTimeTabState extends State<ScreenTimeTab> {
                   ),
                 ),
               ),
-              if (hasAvg)
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 9,
-                    vertical: 5,
+              if (widget.selectedDayOffset > 0)
+                IconButton(
+                  tooltip: 'Next day',
+                  visualDensity: VisualDensity.compact,
+                  constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                  padding: EdgeInsets.zero,
+                  icon: Icon(
+                    Icons.chevron_right_rounded,
+                    size: 20,
+                    color: ns.inkSecondary,
                   ),
-                  decoration: BoxDecoration(
-                    color: deltaBg,
-                    borderRadius: BorderRadius.circular(14),
-                  ),
-                  child: Text(
-                    '${isDown ? "↓" : "↑"} ${formatScreenTimeMs(deltaMs.abs())} vs avg',
-                    style: TextStyle(
-                      fontSize: 11,
-                      fontWeight: FontWeight.w700,
-                      color: deltaColor,
-                      fontFeatures: _tabular,
-                    ),
-                  ),
+                  onPressed: () =>
+                      widget.onSelectDayOffset(widget.selectedDayOffset - 1),
                 ),
-              const SizedBox(width: 6),
+              const SizedBox(width: 4),
               InkWell(
                 onTap: () => _openDailyGoalSheet(context),
-                borderRadius: BorderRadius.circular(14),
+                borderRadius: BorderRadius.circular(999),
                 child: Container(
                   padding: const EdgeInsets.symmetric(
-                    horizontal: 9,
+                    horizontal: 10,
                     vertical: 5,
                   ),
                   decoration: BoxDecoration(
-                    color: cs.surfaceContainerHighest,
-                    borderRadius: BorderRadius.circular(14),
-                    border: Border.all(
-                      color: cs.outlineVariant.withValues(alpha: 0.7),
-                      width: 0.75,
-                    ),
+                    color: ns.surfaceInput,
+                    borderRadius: BorderRadius.circular(999),
+                    border: Border.all(color: ns.borderHairline),
                   ),
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
@@ -732,15 +1078,15 @@ class _ScreenTimeTabState extends State<ScreenTimeTab> {
                       Icon(
                         Icons.flag_outlined,
                         size: 13,
-                        color: hasGoal ? cs.primary : cs.onSurfaceVariant,
+                        color: hasGoal ? ns.accentPrimary : ns.inkSecondary,
                       ),
                       const SizedBox(width: 4),
                       Text(
-                        hasGoal ? formatScreenTimeMs(goalMs) : 'Goal',
+                        hasGoal ? 'Goal: ${formatScreenTimeMs(goalMs)}' : 'Goal',
                         style: TextStyle(
                           fontSize: 11,
                           fontWeight: FontWeight.w700,
-                          color: hasGoal ? cs.primary : cs.onSurfaceVariant,
+                          color: hasGoal ? ns.accentPrimary : ns.inkSecondary,
                           fontFeatures: _tabular,
                         ),
                       ),
@@ -750,58 +1096,145 @@ class _ScreenTimeTabState extends State<ScreenTimeTab> {
               ),
             ],
           ),
-          const SizedBox(height: 18),
-          SizedBox(
-            width: 174,
-            height: 174,
-            child: Stack(
-              alignment: Alignment.center,
-              children: [
-                CustomPaint(
-                  size: const Size(174, 174),
-                  painter: _DonutRingPainter(
-                    slices: slices,
-                    trackColor: cs.surfaceContainerHighest,
-                  ),
+          const SizedBox(height: 16),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              SizedBox(
+                width: 134,
+                height: 134,
+                child: Stack(
+                  alignment: Alignment.center,
+                  children: [
+                    CustomPaint(
+                      size: const Size(134, 134),
+                      painter: _DonutRingPainter(
+                        slices: slices,
+                        trackColor: ns.surfaceInput,
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          FittedBox(
+                            fit: BoxFit.scaleDown,
+                            child: Text(
+                              _formatStdDuration(report.totalScreenTimeMs),
+                              style: TextStyle(
+                                fontSize: 23,
+                                fontWeight: FontWeight.w800,
+                                letterSpacing: -0.6,
+                                color: ns.inkPrimary,
+                                fontFeatures: _tabular,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            hasGoal
+                                ? (overGoal
+                                    ? '+${formatScreenTimeMs(report.totalScreenTimeMs - goalMs)} over goal'
+                                    : '${formatScreenTimeMs(goalMs - report.totalScreenTimeMs)} left')
+                                : 'Screen Time',
+                            style: TextStyle(
+                              fontSize: 10.5,
+                              color: overGoal ? ns.redInk : ns.inkSecondary,
+                              fontWeight: FontWeight.w600,
+                              fontFeatures: _tabular,
+                            ),
+                            textAlign: TextAlign.center,
+                            maxLines: 2,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
                 ),
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 24),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(
-                        _formatStdDuration(report.totalScreenTimeMs),
-                        style: theme.textTheme.headlineSmall?.copyWith(
-                          fontWeight: FontWeight.w800,
-                          letterSpacing: -0.6,
-                          color: cs.onSurface,
-                          fontFeatures: _tabular,
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: report.dailyTotals.isEmpty
+                    ? const SizedBox.shrink()
+                    : SizedBox(
+                        height: 122,
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.end,
+                          children: [
+                            for (final day in report.dailyTotals)
+                              Expanded(
+                                child: _DayBarItem(
+                                  day: day,
+                                  maxMs: maxDailyMs,
+                                  selected:
+                                      day.dayOffset == widget.selectedDayOffset,
+                                  overGoal: hasGoal && day.totalMs > goalMs,
+                                  onTap: () =>
+                                      widget.onSelectDayOffset(day.dayOffset),
+                                ),
+                              ),
+                          ],
                         ),
                       ),
-                      const SizedBox(height: 2),
-                      Text(
-                        hasGoal
-                            ? (overGoal
-                                ? '+${formatScreenTimeMs(report.totalScreenTimeMs - goalMs)} over goal'
-                                : '${formatScreenTimeMs(goalMs - report.totalScreenTimeMs)} left')
-                            : 'Screen time',
-                        style: theme.textTheme.labelSmall?.copyWith(
-                          color: overGoal
-                              ? (isDark
-                                  ? Colors.red.shade300
-                                  : const Color(0xFFB3261E))
-                              : cs.onSurfaceVariant,
-                          fontWeight: FontWeight.w600,
-                          fontFeatures: _tabular,
-                        ),
-                        textAlign: TextAlign.center,
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            ),
+              ),
+            ],
           ),
+          if (avgMs > 0) ...[
+            const SizedBox(height: 12),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              decoration: BoxDecoration(
+                color: ns.surfaceInput,
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: ns.borderHairline),
+              ),
+              child: Row(
+                children: [
+                  Icon(
+                    Icons.insights_rounded,
+                    size: 15,
+                    color: ns.accentPrimary,
+                  ),
+                  const SizedBox(width: 7),
+                  Text(
+                    '7-day average: ${_formatStdDuration(avgMs)}',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                      color: ns.inkPrimary,
+                      fontFeatures: _tabular,
+                    ),
+                  ),
+                  const Spacer(),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 3,
+                    ),
+                    decoration: BoxDecoration(
+                      color: hasAvg ? deltaBg : ns.surfaceElevated,
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(
+                        color: hasAvg ? deltaBorder : ns.borderHairline,
+                      ),
+                    ),
+                    child: Text(
+                      hasAvg
+                          ? '${isDown ? "↓" : "↑"} $pctDiff% vs avg'
+                          : 'On avg',
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                        color: hasAvg ? deltaColor : ns.inkSecondary,
+                        fontFeatures: _tabular,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
           if (hasGoal) ...[
             const SizedBox(height: 14),
             ClipRRect(
@@ -809,19 +1242,17 @@ class _ScreenTimeTabState extends State<ScreenTimeTab> {
               child: LinearProgressIndicator(
                 value: goalFraction,
                 minHeight: 6,
-                backgroundColor: cs.surfaceContainerHighest,
+                backgroundColor: ns.surfaceInput,
                 valueColor: AlwaysStoppedAnimation<Color>(
                   overGoal
-                      ? Colors.redAccent
-                      : (goalFraction >= 0.85
-                          ? Colors.amber.shade600
-                          : cs.primary),
+                      ? ns.redInk
+                      : (goalFraction >= 0.85 ? ns.amberInk : ns.accentPrimary),
                 ),
               ),
             ),
           ],
           if (slices.isNotEmpty) ...[
-            const SizedBox(height: 14),
+            const SizedBox(height: 12),
             Wrap(
               spacing: 12,
               runSpacing: 6,
@@ -832,8 +1263,8 @@ class _ScreenTimeTabState extends State<ScreenTimeTab> {
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       Container(
-                        width: 8,
-                        height: 8,
+                        width: 7,
+                        height: 7,
                         decoration: BoxDecoration(
                           color: slice.color,
                           shape: BoxShape.circle,
@@ -842,40 +1273,15 @@ class _ScreenTimeTabState extends State<ScreenTimeTab> {
                       const SizedBox(width: 5),
                       Text(
                         slice.label,
-                        style: theme.textTheme.labelSmall?.copyWith(
-                          color: cs.onSurfaceVariant,
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: ns.inkSecondary,
                           fontWeight: FontWeight.w600,
                         ),
                       ),
                     ],
                   ),
               ],
-            ),
-          ],
-          if (report.dailyTotals.isNotEmpty) ...[
-            const SizedBox(height: 16),
-            Divider(
-              height: 1,
-              color: cs.outlineVariant.withValues(alpha: 0.7),
-            ),
-            const SizedBox(height: 14),
-            SizedBox(
-              height: 82,
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.end,
-                children: [
-                  for (final day in report.dailyTotals)
-                    Expanded(
-                      child: _DayBarItem(
-                        day: day,
-                        maxMs: maxDailyMs,
-                        selected: day.dayOffset == widget.selectedDayOffset,
-                        overGoal: hasGoal && day.totalMs > goalMs,
-                        onTap: () => widget.onSelectDayOffset(day.dayOffset),
-                      ),
-                    ),
-                ],
-              ),
             ),
           ],
         ],
@@ -929,6 +1335,67 @@ class _ScreenTimeTabState extends State<ScreenTimeTab> {
             value: '${report.notificationCount}',
             label: 'Alerts',
             onTap: () => _openDayAlertsLogSheet(context),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildScreenHabitsRow(
+    BuildContext context,
+    ThemeData theme,
+    ColorScheme cs,
+    bool isDark,
+  ) {
+    final report = widget.report;
+    final homeSub = report.homeSessionCount > 0
+        ? 'Home • ${report.homeSessionCount} ${report.homeSessionCount == 1 ? "visit" : "visits"}'
+        : 'Home & app drawer';
+    final lockSub = report.lockGlanceCount > 0
+        ? 'No unlock • ${report.lockGlanceCount} ${report.lockGlanceCount == 1 ? "glance" : "glances"}'
+        : 'Checked without unlock';
+
+    return Row(
+      children: [
+        Expanded(
+          child: _MetricTile(
+            decoration: _cardDecoration(cs, isDark),
+            icon: Icons.home_outlined,
+            iconColor: isDark ? Colors.indigo.shade300 : const Color(0xFF4F46E5),
+            value: _formatStdDuration(report.homeScreenMs),
+            label: homeSub,
+            onTap: () => _openActivityTimelineSheet(
+              context: context,
+              icon: Icons.home_outlined,
+              iconColor: isDark ? Colors.indigo.shade300 : const Color(0xFF4F46E5),
+              title: 'Home Screen • ${_selectedDayTitle()}',
+              subtitle:
+                  '${_formatStdDuration(report.homeScreenMs)} browsing Home & App Drawer (${report.homeSessionCount} ${report.homeSessionCount == 1 ? "visit" : "visits"})',
+              emptyText:
+                  'No Home screen sessions recorded for ${_selectedDayTitle().toLowerCase()}.',
+              sessions: report.homeSessions,
+            ),
+          ),
+        ),
+        const SizedBox(width: 10),
+        Expanded(
+          child: _MetricTile(
+            decoration: _cardDecoration(cs, isDark),
+            icon: Icons.visibility_outlined,
+            iconColor: isDark ? Colors.purple.shade300 : const Color(0xFF7C3AED),
+            value: _formatStdDuration(report.lockScreenMs),
+            label: lockSub,
+            onTap: () => _openActivityTimelineSheet(
+              context: context,
+              icon: Icons.visibility_outlined,
+              iconColor: isDark ? Colors.purple.shade300 : const Color(0xFF7C3AED),
+              title: 'Without Unlocking • ${_selectedDayTitle()}',
+              subtitle:
+                  '${_formatStdDuration(report.lockScreenMs)} checking time or alerts on lock screen (${report.lockGlanceCount} ${report.lockGlanceCount == 1 ? "glance" : "glances"})',
+              emptyText:
+                  'No lock-screen checks without unlocking recorded for ${_selectedDayTitle().toLowerCase()}.',
+              sessions: report.lockGlances,
+            ),
           ),
         ),
       ],
@@ -1125,33 +1592,63 @@ class _ScreenTimeTabState extends State<ScreenTimeTab> {
           if (report.longestSessionMs >= 60000 &&
               report.longestSessionAppName != null) ...[
             const SizedBox(height: 12),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
-              decoration: BoxDecoration(
-                color: cs.surfaceContainerHighest,
-                borderRadius: BorderRadius.circular(12),
-              ),
-              child: Row(
-                children: [
-                  Icon(
-                    Icons.timelapse_rounded,
-                    size: 16,
-                    color: cs.primary,
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      'Longest single session: ${report.longestSessionAppName} (${_formatStdDuration(report.longestSessionMs)})',
-                      style: theme.textTheme.labelSmall?.copyWith(
-                        color: cs.onSurface,
-                        fontWeight: FontWeight.w600,
-                        fontFeatures: _tabular,
-                      ),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
+            InkWell(
+              onTap: () => _openLongestSessionsSheet(context),
+              borderRadius: BorderRadius.circular(12),
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
+                decoration: BoxDecoration(
+                  color: cs.surfaceContainerHighest,
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Icon(
+                          Icons.timelapse_rounded,
+                          size: 16,
+                          color: cs.primary,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            'Longest single session: ${report.longestSessionAppName} (${_formatStdDuration(report.longestSessionMs)})',
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              color: cs.onSurface,
+                              fontWeight: FontWeight.w700,
+                              fontFeatures: _tabular,
+                            ),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                        Icon(
+                          Icons.chevron_right_rounded,
+                          size: 16,
+                          color: cs.onSurfaceVariant,
+                        ),
+                      ],
                     ),
-                  ),
-                ],
+                    if (_topLongestByApp().length > 1) ...[
+                      const SizedBox(height: 4),
+                      Text(
+                        _topLongestByApp()
+                            .take(3)
+                            .map((e) =>
+                                '${e.appName} ${_formatStdDuration(e.longestSessionMs)}')
+                            .join('  •  '),
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          color: cs.onSurfaceVariant,
+                          fontFeatures: _tabular,
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ],
+                  ],
+                ),
               ),
             ),
           ],
@@ -1224,14 +1721,19 @@ class _ScreenTimeTabState extends State<ScreenTimeTab> {
                         const SizedBox(width: 6),
                         Container(
                           padding: const EdgeInsets.symmetric(
-                            horizontal: 7,
-                            vertical: 2,
+                            horizontal: 8,
+                            vertical: 3,
                           ),
                           decoration: BoxDecoration(
                             color: overGoal
-                                ? Colors.redAccent.withValues(alpha: 0.14)
-                                : cs.surfaceContainerHighest,
-                            borderRadius: BorderRadius.circular(8),
+                                ? context.nsColors.redBg
+                                : context.nsColors.greenBg,
+                            borderRadius: BorderRadius.circular(999),
+                            border: Border.all(
+                              color: overGoal
+                                  ? context.nsColors.redBorder
+                                  : context.nsColors.greenBorder,
+                            ),
                           ),
                           child: Row(
                             mainAxisSize: MainAxisSize.min,
@@ -1242,9 +1744,7 @@ class _ScreenTimeTabState extends State<ScreenTimeTab> {
                                   child: Icon(
                                     Icons.lock_rounded,
                                     size: 10.5,
-                                    color: isDark
-                                        ? Colors.red.shade300
-                                        : const Color(0xFFB3261E),
+                                    color: context.nsColors.redInk,
                                   ),
                                 ),
                               Text(
@@ -1256,10 +1756,8 @@ class _ScreenTimeTabState extends State<ScreenTimeTab> {
                                   fontWeight: FontWeight.w700,
                                   fontFeatures: _tabular,
                                   color: overGoal
-                                      ? (isDark
-                                          ? Colors.red.shade300
-                                          : const Color(0xFFB3261E))
-                                      : cs.onSurfaceVariant,
+                                      ? context.nsColors.redInk
+                                      : context.nsColors.greenInk,
                                 ),
                               ),
                             ],
@@ -1410,6 +1908,123 @@ class _ScreenTimeTabState extends State<ScreenTimeTab> {
                                     color: cs.onSurfaceVariant,
                                   ),
                                 ),
+                        );
+                      },
+                    ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _openActivityTimelineSheet({
+    required BuildContext context,
+    required IconData icon,
+    required Color iconColor,
+    required String title,
+    required String subtitle,
+    required String emptyText,
+    required List<ScreenTimeSession> sessions,
+  }) {
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (ctx) => DraggableScrollableSheet(
+        initialChildSize: 0.65,
+        minChildSize: 0.38,
+        maxChildSize: 0.92,
+        expand: false,
+        builder: (ctx, scrollController) => Column(
+          children: [
+            _SheetHeader(
+              icon: icon,
+              iconColor: iconColor,
+              title: title,
+              subtitle: subtitle,
+            ),
+            const Divider(height: 1),
+            Expanded(
+              child: sessions.isEmpty
+                  ? Center(
+                      child: Padding(
+                        padding: const EdgeInsets.all(24),
+                        child: Text(
+                          emptyText,
+                          style: theme.textTheme.bodyMedium?.copyWith(
+                            color: cs.onSurfaceVariant,
+                          ),
+                          textAlign: TextAlign.center,
+                        ),
+                      ),
+                    )
+                  : ListView.separated(
+                      controller: scrollController,
+                      padding: const EdgeInsets.fromLTRB(16, 10, 16, 24),
+                      itemCount: sessions.length,
+                      separatorBuilder: (_, _) => const Divider(height: 1),
+                      itemBuilder: (ctx, idx) {
+                        final s = sessions[idx];
+                        return ListTile(
+                          dense: true,
+                          contentPadding: const EdgeInsets.symmetric(
+                            horizontal: 4,
+                            vertical: 2,
+                          ),
+                          leading: Container(
+                            width: 34,
+                            height: 34,
+                            decoration: BoxDecoration(
+                              color: iconColor.withValues(alpha: 0.14),
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            alignment: Alignment.center,
+                            child: Text(
+                              '${sessions.length - idx}',
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w700,
+                                color: iconColor,
+                                fontFeatures: _tabular,
+                              ),
+                            ),
+                          ),
+                          title: Text(
+                            '${formatClock12h(s.startAt, includeSeconds: true)} – ${formatClock12h(s.endAt, includeSeconds: true)}',
+                            style: theme.textTheme.titleSmall?.copyWith(
+                              fontWeight: FontWeight.w700,
+                              fontFeatures: _tabular,
+                            ),
+                          ),
+                          subtitle: Text(
+                            s.appName,
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: cs.onSurfaceVariant,
+                            ),
+                          ),
+                          trailing: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 9,
+                              vertical: 4,
+                            ),
+                            decoration: BoxDecoration(
+                              color: cs.surfaceContainerHighest,
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            child: Text(
+                              formatDurationMs(s.durationMs),
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w700,
+                                color: cs.onSurface,
+                                fontFeatures: _tabular,
+                              ),
+                            ),
+                          ),
                         );
                       },
                     ),
@@ -1638,12 +2253,137 @@ class _ScreenTimeTabState extends State<ScreenTimeTab> {
     );
   }
 
-  void _openDailyGoalSheet(BuildContext context) {
+  List<({String packageName, String appName, int longestSessionMs, int? startAt, int? endAt})>
+      _topLongestByApp() {
+    final bestSessionByPkg = <String, ScreenTimeSession>{};
+    for (final s in widget.report.sessions) {
+      final prev = bestSessionByPkg[s.packageName];
+      if (prev == null || s.durationMs > prev.durationMs) {
+        bestSessionByPkg[s.packageName] = s;
+      }
+    }
+    final items =
+        <({String packageName, String appName, int longestSessionMs, int? startAt, int? endAt})>[];
+    for (final app in widget.report.apps) {
+      final bestSess = bestSessionByPkg[app.packageName];
+      final ms = math.max(app.longestSessionMs, bestSess?.durationMs ?? 0);
+      if (ms < 1000) continue;
+      items.add((
+        packageName: app.packageName,
+        appName: app.appName,
+        longestSessionMs: ms,
+        startAt: bestSess?.startAt,
+        endAt: bestSess?.endAt,
+      ));
+    }
+    items.sort((a, b) => b.longestSessionMs.compareTo(a.longestSessionMs));
+    return items;
+  }
+
+  void _openLongestSessionsSheet(BuildContext context) {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
+    final entries = _topLongestByApp();
+
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (ctx) => DraggableScrollableSheet(
+        initialChildSize: 0.62,
+        minChildSize: 0.38,
+        maxChildSize: 0.9,
+        expand: false,
+        builder: (ctx, scrollController) => Column(
+          children: [
+            _SheetHeader(
+              icon: Icons.timelapse_rounded,
+              iconColor: cs.primary,
+              title: 'Longest Single Sessions • ${_selectedDayTitle()}',
+              subtitle: 'Peak uninterrupted focus or usage per app',
+            ),
+            const Divider(height: 1),
+            Expanded(
+              child: entries.isEmpty
+                  ? Center(
+                      child: Text(
+                        'No session durations recorded yet.',
+                        style: theme.textTheme.bodyMedium?.copyWith(
+                          color: cs.onSurfaceVariant,
+                        ),
+                      ),
+                    )
+                  : ListView.separated(
+                      controller: scrollController,
+                      padding: const EdgeInsets.fromLTRB(16, 10, 16, 24),
+                      itemCount: entries.length,
+                      separatorBuilder: (_, _) => const Divider(height: 1),
+                      itemBuilder: (ctx, idx) {
+                        final item = entries[idx];
+                        return ListTile(
+                          dense: true,
+                          contentPadding: const EdgeInsets.symmetric(
+                            horizontal: 4,
+                            vertical: 2,
+                          ),
+                          leading: AppIconAvatar(
+                            api: widget.api,
+                            packageName: item.packageName,
+                            appName: item.appName,
+                            size: 36,
+                          ),
+                          title: Text(
+                            item.appName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.titleSmall?.copyWith(
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                          subtitle: item.startAt != null && item.endAt != null
+                              ? Text(
+                                  '${formatClock12h(item.startAt!)} – ${formatClock12h(item.endAt!)}',
+                                  style: theme.textTheme.bodySmall?.copyWith(
+                                    color: cs.onSurfaceVariant,
+                                    fontFeatures: _tabular,
+                                  ),
+                                )
+                              : null,
+                          trailing: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 9,
+                              vertical: 4,
+                            ),
+                            decoration: BoxDecoration(
+                              color: cs.primaryContainer,
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            child: Text(
+                              _formatStdDuration(item.longestSessionMs),
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w700,
+                                color: cs.primary,
+                                fontFeatures: _tabular,
+                              ),
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _openDailyGoalSheet(BuildContext context) {
     final currentMin = widget.report.dailyGoalMinutes;
+    var pendingMin = currentMin;
     const presets = [
       (label: 'No limit', minutes: 0),
+      (label: '1h / day', minutes: 60),
       (label: '2h / day', minutes: 120),
       (label: '3h / day', minutes: 180),
       (label: '4h / day', minutes: 240),
@@ -1653,67 +2393,169 @@ class _ScreenTimeTabState extends State<ScreenTimeTab> {
 
     showModalBottomSheet<void>(
       context: context,
+      isScrollControlled: true,
       useSafeArea: true,
-      builder: (ctx) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Center(
-                child: Container(
-                  width: 36,
-                  height: 4,
-                  decoration: BoxDecoration(
-                    color: cs.outlineVariant,
-                    borderRadius: BorderRadius.circular(2),
-                  ),
-                ),
-              ),
-              const SizedBox(height: 16),
-              Text(
-                'Daily Screen Time Goal',
-                style: theme.textTheme.titleMedium?.copyWith(
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-              const SizedBox(height: 4),
-              Text(
-                'Set a mindful daily screen time budget to track progress.',
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: cs.onSurfaceVariant,
-                ),
-              ),
-              const SizedBox(height: 16),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setSheetState) {
+          final ns = ctx.nsColors;
+          return SafeArea(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.fromLTRB(20, 12, 20, 22),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  for (final preset in presets)
-                    ChoiceChip(
-                      label: Text(preset.label),
-                      selected: currentMin == preset.minutes,
-                      labelStyle: TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w600,
-                        color: currentMin == preset.minutes
-                            ? Colors.white
-                            : cs.onSurface,
+                  Center(
+                    child: Container(
+                      width: 36,
+                      height: 4,
+                      decoration: BoxDecoration(
+                        color: ns.borderHighlight,
+                        borderRadius: BorderRadius.circular(999),
                       ),
-                      onSelected: (_) async {
-                        Navigator.of(ctx).pop();
-                        await widget.api.setScreenTimeGoal(
-                          goalMinutes: preset.minutes,
-                        );
-                        await widget.onRefresh();
-                      },
                     ),
+                  ),
+                  const SizedBox(height: 14),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          'Daily Screen Time Goal',
+                          style: TextStyle(
+                            fontSize: 16.5,
+                            fontWeight: FontWeight.w700,
+                            color: ns.inkPrimary,
+                          ),
+                        ),
+                      ),
+                      TextButton(
+                        onPressed: () {
+                          Navigator.of(ctx).pop();
+                          _openAppLimitsScreen(context);
+                        },
+                        child: const Text('App Limits'),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    'Set a daily screen time budget or fine-tune custom minutes.',
+                    style: TextStyle(fontSize: 12.5, color: ns.inkSecondary),
+                  ),
+                  const SizedBox(height: 14),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      for (final preset in presets)
+                        ChoiceChip(
+                          label: Text(preset.label),
+                          selected: pendingMin == preset.minutes,
+                          labelStyle: TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w600,
+                            color: pendingMin == preset.minutes
+                                ? Colors.white
+                                : ns.inkPrimary,
+                          ),
+                          onSelected: (_) async {
+                            Navigator.of(ctx).pop();
+                            await widget.api.setScreenTimeGoal(
+                              goalMinutes: preset.minutes,
+                            );
+                            await widget.onRefresh();
+                          },
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 14),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 8,
+                    ),
+                    decoration: BoxDecoration(
+                      color: ns.surfaceInput,
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(color: ns.borderHairline),
+                    ),
+                    child: Row(
+                      children: [
+                        TextButton(
+                          onPressed: pendingMin >= 15
+                              ? () => setSheetState(
+                                    () => pendingMin =
+                                        (pendingMin - 15).clamp(0, 1440),
+                                  )
+                              : null,
+                          child: const Text('-15m'),
+                        ),
+                        Expanded(
+                          child: Text(
+                            pendingMin <= 0
+                                ? 'No limit'
+                                : formatScreenTimeMs(pendingMin * 60000),
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              fontSize: 16,
+                              fontWeight: FontWeight.w800,
+                              color: ns.inkPrimary,
+                              fontFeatures: _tabular,
+                            ),
+                          ),
+                        ),
+                        TextButton(
+                          onPressed: pendingMin < 1440
+                              ? () => setSheetState(
+                                    () => pendingMin =
+                                        (pendingMin + 15).clamp(0, 1440),
+                                  )
+                              : null,
+                          child: const Text('+15m'),
+                        ),
+                      ],
+                    ),
+                  ),
+                  if (pendingMin != currentMin) ...[
+                    const SizedBox(height: 14),
+                    Container(
+                      height: 46,
+                      decoration: BoxDecoration(
+                        gradient: ns.primaryCtaGradient,
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: Material(
+                        color: Colors.transparent,
+                        borderRadius: BorderRadius.circular(999),
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(999),
+                          onTap: () async {
+                            Navigator.of(ctx).pop();
+                            await widget.api.setScreenTimeGoal(
+                              goalMinutes: pendingMin,
+                            );
+                            await widget.onRefresh();
+                          },
+                          child: Center(
+                            child: Text(
+                              pendingMin <= 0
+                                  ? 'Clear Goal'
+                                  : 'Save ${formatScreenTimeMs(pendingMin * 60000)} Goal',
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
                 ],
               ),
-            ],
-          ),
-        ),
+            ),
+          );
+        },
       ),
     );
   }
@@ -1839,6 +2681,21 @@ class _ScreenTimeTabState extends State<ScreenTimeTab> {
                     child: _DetailStatPill(
                       label: 'Avg',
                       value: avgOpenMs > 0 ? _formatStdDuration(avgOpenMs) : '0m',
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: _DetailStatPill(
+                      label: 'Longest',
+                      value: app.longestSessionMs > 0
+                          ? _formatStdDuration(app.longestSessionMs)
+                          : (appSessions.isNotEmpty
+                              ? _formatStdDuration(
+                                  appSessions
+                                      .map((s) => s.durationMs)
+                                      .reduce(math.max),
+                                )
+                              : '0m'),
                     ),
                   ),
                 ],
@@ -2149,26 +3006,29 @@ class _SortChip extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
+    final ns = context.nsColors;
     return GestureDetector(
       onTap: onTap,
       child: AnimatedContainer(
         duration: const Duration(milliseconds: 150),
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
         decoration: BoxDecoration(
-          color: selected ? cs.primary : cs.surface,
-          borderRadius: BorderRadius.circular(14),
+          color: selected ? ns.accentPillFill : ns.surfaceCard,
+          borderRadius: BorderRadius.circular(999),
           border: Border.all(
-            color: selected ? cs.primary : cs.outlineVariant,
-            width: 0.85,
+            color: selected ? ns.accentPillFill : ns.borderHairline,
+            width: 1,
           ),
+          boxShadow: selected && ns.isDark
+              ? [BoxShadow(color: ns.accentGlow, blurRadius: 10)]
+              : null,
         ),
         child: Text(
           label,
           style: TextStyle(
-            fontSize: 11.5,
+            fontSize: 12,
             fontWeight: FontWeight.w700,
-            color: selected ? Colors.white : cs.onSurfaceVariant,
+            color: selected ? Colors.white : ns.inkSecondary,
           ),
         ),
       ),
@@ -2199,7 +3059,7 @@ class _DonutRingPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    const strokeWidth = 14.0;
+    const strokeWidth = 12.0;
     final center = Offset(size.width / 2, size.height / 2);
     final radius = (math.min(size.width, size.height) - strokeWidth) / 2;
     final rect = Rect.fromCircle(center: center, radius: radius);
@@ -2252,10 +3112,12 @@ class _DayBarItem extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
+    final ns = context.nsColors;
+    const trackHeight = 90.0;
     final ratio = maxMs > 0 ? (day.totalMs / maxMs).clamp(0.0, 1.0) : 0.0;
-    final barHeight = day.totalMs <= 0 ? 6.0 : math.max(10.0, ratio * 48.0);
-    final activeColor = overGoal ? Colors.redAccent : cs.primary;
+    final barHeight =
+        day.totalMs <= 0 ? 8.0 : math.max(12.0, ratio * trackHeight);
+    final activeColor = overGoal ? ns.redInk : ns.accentPrimary;
 
     return GestureDetector(
       onTap: onTap,
@@ -2263,28 +3125,47 @@ class _DayBarItem extends StatelessWidget {
       child: Column(
         mainAxisAlignment: MainAxisAlignment.end,
         children: [
-          AnimatedContainer(
-            duration: const Duration(milliseconds: 220),
-            width: 14,
-            height: barHeight,
+          Container(
+            width: 12,
+            height: trackHeight,
             decoration: BoxDecoration(
-              color: selected
-                  ? activeColor
-                  : (day.totalMs > 0
-                      ? activeColor.withValues(alpha: 0.28)
-                      : cs.surfaceContainerHighest),
-              borderRadius: BorderRadius.circular(7),
+              color: ns.surfaceInput,
+              borderRadius: BorderRadius.circular(999),
+            ),
+            alignment: Alignment.bottomCenter,
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 220),
+              width: 12,
+              height: barHeight,
+              decoration: BoxDecoration(
+                color: selected
+                    ? activeColor
+                    : (day.totalMs > 0
+                        ? activeColor.withValues(alpha: 0.34)
+                        : Colors.transparent),
+                borderRadius: BorderRadius.circular(999),
+                boxShadow: selected && ns.isDark
+                    ? [
+                        BoxShadow(
+                          color: ns.accentGlow,
+                          blurRadius: 10,
+                        ),
+                      ]
+                    : null,
+              ),
             ),
           ),
-          const SizedBox(height: 7),
-          Text(
-            day.label,
-            maxLines: 1,
-            overflow: TextOverflow.clip,
-            style: TextStyle(
-              fontSize: 11,
-              fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
-              color: selected ? activeColor : cs.onSurfaceVariant,
+          const SizedBox(height: 6),
+          FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Text(
+              day.label,
+              maxLines: 1,
+              style: TextStyle(
+                fontSize: 10.5,
+                fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                color: selected ? activeColor : ns.inkSecondary,
+              ),
             ),
           ),
         ],

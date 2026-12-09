@@ -14,6 +14,13 @@ object NotistarPrefs {
     private const val KEY_APP_SCREEN_GOALS = "app_screen_goals"
     private const val KEY_STRICT_LIMIT_MODE = "strict_limit_mode"
     private const val KEY_APP_TEMP_SNOOZES = "app_temp_snoozes"
+    private const val KEY_LAST_SCREEN_SYNC_AT = "last_screen_sync_at"
+    private const val KEY_DEFAULT_FEED_FILTER = "default_feed_filter"
+    private const val KEY_SCREEN_HABIT_BACKFILLED_V2 = "screen_habit_backfilled_v3"
+    private const val KEY_THEME_MODE = "theme_mode"
+
+    private val VALID_DEFAULT_FILTERS = setOf("all", "no_ongoing", "apps", "calls", "today")
+    private val VALID_THEME_MODES = setOf("system", "light", "dark")
 
     private fun prefs(context: Context): SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -97,6 +104,20 @@ object NotistarPrefs {
         prefs(context).edit().putBoolean(KEY_STRICT_LIMIT_MODE, strict).apply()
     }
 
+    fun getLastScreenSyncAt(context: Context): Long =
+        prefs(context).getLong(KEY_LAST_SCREEN_SYNC_AT, 0L)
+
+    fun setLastScreenSyncAt(context: Context, ts: Long) {
+        prefs(context).edit().putLong(KEY_LAST_SCREEN_SYNC_AT, ts).apply()
+    }
+
+    fun isScreenHabitBackfilled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_SCREEN_HABIT_BACKFILLED_V2, false)
+
+    fun setScreenHabitBackfilled(context: Context, done: Boolean) {
+        prefs(context).edit().putBoolean(KEY_SCREEN_HABIT_BACKFILLED_V2, done).apply()
+    }
+
     fun getAppTempSnoozeUntil(context: Context, packageName: String): Long {
         val raw = prefs(context).getString(KEY_APP_TEMP_SNOOZES, null) ?: return 0L
         return try {
@@ -121,10 +142,32 @@ object NotistarPrefs {
         prefs(context).edit().putString(KEY_APP_TEMP_SNOOZES, json.toString()).apply()
     }
 
+    fun getDefaultFeedFilter(context: Context): String {
+        val raw = prefs(context).getString(KEY_DEFAULT_FEED_FILTER, "no_ongoing")
+        return if (raw != null && VALID_DEFAULT_FILTERS.contains(raw)) raw else "no_ongoing"
+    }
+
+    fun setDefaultFeedFilter(context: Context, value: String) {
+        val normalized = if (VALID_DEFAULT_FILTERS.contains(value)) value else "no_ongoing"
+        prefs(context).edit().putString(KEY_DEFAULT_FEED_FILTER, normalized).apply()
+    }
+
+    fun getThemeMode(context: Context): String {
+        val raw = prefs(context).getString(KEY_THEME_MODE, "system")
+        return if (raw != null && VALID_THEME_MODES.contains(raw)) raw else "system"
+    }
+
+    fun setThemeMode(context: Context, value: String) {
+        val normalized = if (VALID_THEME_MODES.contains(value)) value else "system"
+        prefs(context).edit().putString(KEY_THEME_MODE, normalized).apply()
+    }
+
     fun toMap(context: Context): Map<String, Any> = mapOf(
         "captureEnabled" to isCaptureEnabled(context),
         "keepAliveEnabled" to isKeepAliveEnabled(context),
         "dedupWindowMs" to getDedupWindowMs(context),
         "ignoredPackages" to getIgnoredPackages(context).sorted(),
+        "defaultFeedFilter" to getDefaultFeedFilter(context),
+        "themeMode" to getThemeMode(context),
     )
 }

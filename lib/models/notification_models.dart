@@ -333,19 +333,36 @@ class CaptureSettings {
     required this.keepAliveEnabled,
     required this.dedupWindowMs,
     required this.ignoredPackages,
+    this.defaultFeedFilter = 'no_ongoing',
+    this.themeMode = 'system',
   });
 
   final bool captureEnabled;
   final bool keepAliveEnabled;
   final int dedupWindowMs;
   final Set<String> ignoredPackages;
+  final String defaultFeedFilter;
+  final String themeMode;
 
   static const defaults = CaptureSettings(
     captureEnabled: true,
     keepAliveEnabled: true,
     dedupWindowMs: 1000,
     ignoredPackages: {},
+    defaultFeedFilter: 'no_ongoing',
+    themeMode: 'system',
   );
+
+  static String normalizeThemeMode(String? value) {
+    switch (value) {
+      case 'light':
+      case 'dark':
+      case 'system':
+        return value!;
+      default:
+        return 'system';
+    }
+  }
 
   factory CaptureSettings.fromMap(Map<dynamic, dynamic> map) {
     final pkgs = (map['ignoredPackages'] as List<dynamic>?)
@@ -357,6 +374,10 @@ class CaptureSettings {
       keepAliveEnabled: map['keepAliveEnabled'] != false,
       dedupWindowMs: (map['dedupWindowMs'] as num?)?.toInt() ?? 1000,
       ignoredPackages: pkgs,
+      defaultFeedFilter: FeedSearchFilters.normalizeDefaultFilter(
+        map['defaultFeedFilter'] as String?,
+      ),
+      themeMode: normalizeThemeMode(map['themeMode'] as String?),
     );
   }
 }
@@ -404,7 +425,7 @@ class ImportResult {
 class FeedSearchFilters {
   const FeedSearchFilters({
     this.query = '',
-    this.filterMode = 'all',
+    this.filterMode = 'no_ongoing',
     this.selectedPackages = const {},
     this.starredOnly = false,
     this.timePreset = 'any',
@@ -421,6 +442,62 @@ class FeedSearchFilters {
   final String sortOrder;
 
   static const empty = FeedSearchFilters();
+
+  static const List<String> allowedDefaultFilters = [
+    'all',
+    'no_ongoing',
+    'apps',
+    'calls',
+    'today',
+  ];
+
+  static String normalizeDefaultFilter(String? value) {
+    return value != null && allowedDefaultFilters.contains(value)
+        ? value
+        : 'no_ongoing';
+  }
+
+  static String defaultFilterLabel(String value) {
+    switch (normalizeDefaultFilter(value)) {
+      case 'all':
+        return 'All';
+      case 'apps':
+        return 'Apps';
+      case 'calls':
+        return 'Calls';
+      case 'today':
+        return 'Today';
+      case 'no_ongoing':
+      default:
+        return 'No ongoing';
+    }
+  }
+
+  static FeedSearchFilters forDefaultFilter(String defaultFilter) {
+    switch (normalizeDefaultFilter(defaultFilter)) {
+      case 'all':
+      case 'apps':
+        return const FeedSearchFilters(filterMode: 'all');
+      case 'calls':
+        return const FeedSearchFilters(filterMode: 'calls');
+      case 'today':
+        return const FeedSearchFilters(filterMode: 'all', timePreset: 'today');
+      case 'no_ongoing':
+      default:
+        return const FeedSearchFilters(filterMode: 'no_ongoing');
+    }
+  }
+
+  bool sameFiltersAs(FeedSearchFilters other) {
+    if (query.trim() != other.query.trim()) return false;
+    if (filterMode != other.filterMode) return false;
+    if (starredOnly != other.starredOnly) return false;
+    if (timePreset != other.timePreset) return false;
+    if (sortOrder != other.sortOrder) return false;
+    if (customRange != other.customRange) return false;
+    if (selectedPackages.length != other.selectedPackages.length) return false;
+    return selectedPackages.containsAll(other.selectedPackages);
+  }
 
   int? get fromMs {
     final now = DateTime.now();
@@ -451,7 +528,7 @@ class FeedSearchFilters {
 
   int get activeFilterCount {
     var count = 0;
-    if (filterMode != 'all') count++;
+    if (filterMode != 'all' && filterMode != 'no_ongoing') count++;
     if (selectedPackages.isNotEmpty) count++;
     if (starredOnly) count++;
     if (timePreset != 'any') count++;
@@ -515,6 +592,7 @@ class ScreenTimeAppUsage {
     required this.appName,
     required this.durationMs,
     required this.launchCount,
+    this.longestSessionMs = 0,
     this.notificationCount = 0,
     this.goalMinutes = 0,
   });
@@ -523,6 +601,7 @@ class ScreenTimeAppUsage {
   final String appName;
   final int durationMs;
   final int launchCount;
+  final int longestSessionMs;
   final int notificationCount;
   final int goalMinutes;
 
@@ -532,6 +611,7 @@ class ScreenTimeAppUsage {
       appName: (map['appName'] as String?) ?? '',
       durationMs: (map['durationMs'] as num?)?.toInt() ?? 0,
       launchCount: (map['launchCount'] as num?)?.toInt() ?? 0,
+      longestSessionMs: (map['longestSessionMs'] as num?)?.toInt() ?? 0,
       notificationCount: (map['notificationCount'] as num?)?.toInt() ?? 0,
       goalMinutes: (map['goalMinutes'] as num?)?.toInt() ?? 0,
     );
@@ -574,6 +654,12 @@ class ScreenTimeReport {
     required this.dayEndMs,
     this.earliestRecordedAt,
     required this.totalScreenTimeMs,
+    this.homeScreenMs = 0,
+    this.homeSessionCount = 0,
+    this.homeSessions = const [],
+    this.lockScreenMs = 0,
+    this.lockGlanceCount = 0,
+    this.lockGlances = const [],
     required this.unlockCount,
     required this.launchCount,
     required this.notificationCount,
@@ -596,7 +682,15 @@ class ScreenTimeReport {
   final int dayEndMs;
   final int? earliestRecordedAt;
   final int totalScreenTimeMs;
+  final int homeScreenMs;
+  final int homeSessionCount;
+  final List<ScreenTimeSession> homeSessions;
+  final int lockScreenMs;
+  final int lockGlanceCount;
+  final List<ScreenTimeSession> lockGlances;
   final int unlockCount;
+
+  int get totalAwakeMs => totalScreenTimeMs + homeScreenMs + lockScreenMs;
   final int launchCount;
   final int notificationCount;
   final int dailyGoalMinutes;
@@ -617,6 +711,12 @@ class ScreenTimeReport {
     dayStartMs: 0,
     dayEndMs: 0,
     totalScreenTimeMs: 0,
+    homeScreenMs: 0,
+    homeSessionCount: 0,
+    homeSessions: [],
+    lockScreenMs: 0,
+    lockGlanceCount: 0,
+    lockGlances: [],
     unlockCount: 0,
     launchCount: 0,
     notificationCount: 0,
@@ -634,6 +734,8 @@ class ScreenTimeReport {
     final rawHourly = map['hourlyMs'] as List? ?? const [];
     final rawApps = map['apps'] as List? ?? const [];
     final rawSessions = map['sessions'] as List? ?? const [];
+    final rawHomeSessions = map['homeSessions'] as List? ?? const [];
+    final rawLockGlances = map['lockGlances'] as List? ?? const [];
     final rawUnlocks = map['unlocks'] as List? ?? const [];
     return ScreenTimeReport(
       usageAccessGranted: map['usageAccessGranted'] == true,
@@ -644,6 +746,18 @@ class ScreenTimeReport {
       dayEndMs: (map['dayEndMs'] as num?)?.toInt() ?? 0,
       earliestRecordedAt: (map['earliestRecordedAt'] as num?)?.toInt(),
       totalScreenTimeMs: (map['totalScreenTimeMs'] as num?)?.toInt() ?? 0,
+      homeScreenMs: (map['homeScreenMs'] as num?)?.toInt() ?? 0,
+      homeSessionCount: (map['homeSessionCount'] as num?)?.toInt() ?? 0,
+      homeSessions: rawHomeSessions
+          .whereType<Map>()
+          .map(ScreenTimeSession.fromMap)
+          .toList(),
+      lockScreenMs: (map['lockScreenMs'] as num?)?.toInt() ?? 0,
+      lockGlanceCount: (map['lockGlanceCount'] as num?)?.toInt() ?? 0,
+      lockGlances: rawLockGlances
+          .whereType<Map>()
+          .map(ScreenTimeSession.fromMap)
+          .toList(),
       unlockCount: (map['unlockCount'] as num?)?.toInt() ?? 0,
       launchCount: (map['launchCount'] as num?)?.toInt() ?? 0,
       notificationCount: (map['notificationCount'] as num?)?.toInt() ?? 0,

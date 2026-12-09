@@ -37,6 +37,8 @@ class MainActivity : FlutterActivity() {
     private var pendingExportResult: MethodChannel.Result? = null
     private var pendingExportFile: File? = null
     private var pendingImportResult: MethodChannel.Result? = null
+    @Volatile
+    private var lastPermissionSnapshot: String? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -60,6 +62,37 @@ class MainActivity : FlutterActivity() {
 
     override fun onResume() {
         super.onResume()
+        refreshSystemBindings()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            refreshSystemBindings()
+            emitPermissionsIfChanged()
+            mainHandler.postDelayed({ emitPermissionsIfChanged() }, 400L)
+            mainHandler.postDelayed({ emitPermissionsIfChanged() }, 1100L)
+        }
+    }
+
+    private fun currentPermissionSnapshot(): String {
+        val status = buildStatusMap()
+        val usage = ScreenTimeHelper.isUsageAccessGranted(this)
+        val guard = NotistarAppBlockerService.isAccessibilityEnabled(this)
+        return "${status["notificationAccessGranted"]}|${status["listenerConnected"]}|" +
+            "${status["batteryOptimizationIgnored"]}|${status["keepAliveRunning"]}|" +
+            "${status["postNotificationsGranted"]}|${status["callLogGranted"]}|$usage|$guard"
+    }
+
+    private fun emitPermissionsIfChanged() {
+        val snap = currentPermissionSnapshot()
+        if (snap != lastPermissionSnapshot) {
+            lastPermissionSnapshot = snap
+            NotistarEventBus.emitPermissionsRefresh()
+        }
+    }
+
+    private fun refreshSystemBindings() {
         NotistarListenerService.requestRebindIfNeeded(this)
         if (NotistarPrefs.isKeepAliveEnabled(this)) {
             NotistarKeepAliveService.startIfPermitted(this)
@@ -71,7 +104,8 @@ class MainActivity : FlutterActivity() {
             }
         }
         safeExecute {
-            ScreenTimeHelper.syncRecentUsageEventsToDb(this)
+            ScreenTimeHelper.syncRecentUsageEventsToDb(this, force = true)
+            NotistarEventBus.emitScreenTimeRefresh()
         }
     }
 
@@ -87,9 +121,15 @@ class MainActivity : FlutterActivity() {
                 CallLogSyncHelper.syncRecentCalls(this, limit = 100)
             }
         }
+        if (NotistarPrefs.isKeepAliveEnabled(this)) {
+            NotistarKeepAliveService.startIfPermitted(this)
+        }
+        emitPermissionsIfChanged()
+        mainHandler.postDelayed({ emitPermissionsIfChanged() }, 400L)
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacksAndMessages(null)
         ioExecutor.shutdownNow()
         super.onDestroy()
     }
@@ -255,6 +295,7 @@ class MainActivity : FlutterActivity() {
                 } else {
                     NotistarKeepAliveService.stop(this)
                 }
+                lastPermissionSnapshot = currentPermissionSnapshot()
                 result.success(buildStatusMap())
             }
             "getNotifications" -> {
@@ -406,6 +447,12 @@ class MainActivity : FlutterActivity() {
                 call.argument<Number>("dedupWindowMs")?.let {
                     NotistarPrefs.setDedupWindowMs(this, it.toLong())
                 }
+                call.argument<String>("defaultFeedFilter")?.let {
+                    NotistarPrefs.setDefaultFeedFilter(this, it)
+                }
+                call.argument<String>("themeMode")?.let {
+                    NotistarPrefs.setThemeMode(this, it)
+                }
                 val togglePkg = call.argument<String>("togglePackageName")
                 val toggleIgnored = call.argument<Boolean>("toggleIgnored")
                 if (!togglePkg.isNullOrBlank() && toggleIgnored != null) {
@@ -468,6 +515,11 @@ class MainActivity : FlutterActivity() {
                 val strict = call.argument<Boolean>("strict") ?: false
                 NotistarPrefs.setStrictLimitMode(this, strict)
                 result.success(true)
+            }
+            "getInstalledApps" -> {
+                runAsync(result) {
+                    ScreenTimeHelper.getManageableApps(this)
+                }
             }
             "exportJson" -> {
                 if (pendingExportResult != null) {

@@ -5,18 +5,60 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import java.util.concurrent.Executors
 
 class NotistarKeepAliveService : Service() {
+
+    private val screenSyncExecutor = Executors.newSingleThreadExecutor()
+    private var screenReceiverRegistered = false
+
+    private val screenStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val action = intent?.action ?: return
+            if (action == Intent.ACTION_USER_PRESENT || action == Intent.ACTION_SCREEN_OFF) {
+                val appCtx = applicationContext
+                try {
+                    screenSyncExecutor.execute {
+                        if (ScreenTimeHelper.isUsageAccessGranted(appCtx)) {
+                            ScreenTimeHelper.syncRecentUsageEventsToDb(appCtx, force = false)
+                            NotistarEventBus.emitScreenTimeRefresh()
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
         isRunning = true
         createNotificationChannel()
+        registerScreenReceiver()
+    }
+
+    private fun registerScreenReceiver() {
+        if (screenReceiverRegistered) return
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_USER_PRESENT)
+            addAction(Intent.ACTION_SCREEN_OFF)
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(screenStateReceiver, filter, Context.RECEIVER_EXPORTED)
+            } else {
+                registerReceiver(screenStateReceiver, filter)
+            }
+            screenReceiverRegistered = true
+        } catch (_: Exception) {
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -43,8 +85,12 @@ class NotistarKeepAliveService : Service() {
             return START_NOT_STICKY
         }
 
+        val wasRunning = isRunning
         isRunning = true
         NotistarListenerService.requestRebindIfNeeded(applicationContext)
+        if (!wasRunning) {
+            NotistarEventBus.emitPermissionsRefresh()
+        }
         return START_STICKY
     }
 
@@ -54,7 +100,19 @@ class NotistarKeepAliveService : Service() {
     }
 
     override fun onDestroy() {
+        if (screenReceiverRegistered) {
+            try {
+                unregisterReceiver(screenStateReceiver)
+            } catch (_: Exception) {
+            }
+            screenReceiverRegistered = false
+        }
+        screenSyncExecutor.shutdownNow()
+        val wasRunning = isRunning
         isRunning = false
+        if (wasRunning) {
+            NotistarEventBus.emitPermissionsRefresh()
+        }
         super.onDestroy()
     }
 
@@ -117,6 +175,7 @@ class NotistarKeepAliveService : Service() {
         var isRunning: Boolean = false
 
         fun startIfPermitted(context: Context) {
+            if (isRunning) return
             if (!NotistarPrefs.isKeepAliveEnabled(context)) return
             if (!NotistarListenerService.isNotificationAccessGranted(context)) return
 
