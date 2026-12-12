@@ -1,3 +1,5 @@
+import 'dart:io' show File;
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -35,6 +37,39 @@ class NotificationDetailSheet extends StatelessWidget {
     );
   }
 
+  void _openImageViewer(BuildContext context, String path) {
+    showDialog<void>(
+      context: context,
+      barrierColor: Colors.black87,
+      builder: (_) => _ImageViewerDialog(api: api, path: path),
+    );
+  }
+
+  Future<void> _openTarget(BuildContext context) async {
+    final outcome = await api.openNotificationTarget(
+      notificationKey: record.notificationKey,
+      packageName: record.packageName,
+      actionUri: record.actionUri,
+    );
+    if (!context.mounted) return;
+    if (outcome == 'launched_intent' || outcome == 'launched_uri') {
+      Navigator.of(context).pop();
+    } else if (outcome == 'launched_app') {
+      Navigator.of(context).pop();
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Direct chat link expired after dismissal — opened ${record.appName}',
+          ),
+        ),
+      );
+    } else {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Unable to open ${record.appName}')),
+      );
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -45,11 +80,7 @@ class NotificationDetailSheet extends StatelessWidget {
         record.deletedOriginalText != null &&
         record.deletedOriginalText!.trim().isNotEmpty;
 
-    final copyPayload = [
-      record.displayTitle,
-      if (hasRecoveredDelete) record.deletedOriginalText!.trim(),
-      if (body.isNotEmpty) body,
-    ].join('\n');
+    final copyPayload = body.isNotEmpty ? body : record.displayTitle;
 
     final statusPill = _resolveStatusPill(ns);
 
@@ -304,6 +335,38 @@ class NotificationDetailSheet extends StatelessWidget {
                             ],
                           ),
                         ),
+                      if (record.imagePath != null &&
+                          record.imagePath!.trim().isNotEmpty) ...[
+                        const SizedBox(height: 12),
+                        Align(
+                          alignment: Alignment.centerLeft,
+                          child: Material(
+                            type: MaterialType.transparency,
+                            borderRadius: BorderRadius.circular(12),
+                            clipBehavior: Clip.antiAlias,
+                            child: InkWell(
+                              key: const ValueKey('detail_image_preview'),
+                              onTap: () => _openImageViewer(
+                                context,
+                                record.imagePath!.trim(),
+                              ),
+                              child: ConstrainedBox(
+                                constraints: const BoxConstraints(
+                                  minWidth: 56,
+                                  minHeight: 56,
+                                  maxWidth: 88,
+                                  maxHeight: 88,
+                                ),
+                                child: Image.file(
+                                  File(record.imagePath!.trim()),
+                                  fit: BoxFit.contain,
+                                  errorBuilder: (_, _, _) => const SizedBox.shrink(),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
                       const SizedBox(height: 14),
                       // Grouped Metadata Card
                       Container(
@@ -319,9 +382,13 @@ class NotificationDetailSheet extends StatelessWidget {
                               value: hasRecoveredDelete
                                   ? 'Recovered locally'
                                   : (record.isCall
-                                      ? (record.callDurationMs != null
-                                          ? 'Ended • ${formatDurationMs(record.callDurationMs!)}'
-                                          : 'Call recorded')
+                                      ? (record.isLiveOngoingCall
+                                          ? 'In call (Started ${formatTimeHm(record.capturedAt)})'
+                                          : (record.callDurationMs != null
+                                              ? (record.callDurationMs! >= 1000
+                                                  ? 'Ended • ${formatDurationMs(record.callDurationMs!)}'
+                                                  : 'Ended • ${formatTimeHm(record.removedAt!)}')
+                                              : 'Call recorded'))
                                       : 'Archived locally'),
                               valueColor: hasRecoveredDelete ||
                                       record.isAnsweredCall ||
@@ -333,9 +400,18 @@ class NotificationDetailSheet extends StatelessWidget {
                             ),
                             _MetaDivider(color: ns.borderHairline),
                             _MetaRow(
-                              label: 'Posted',
-                              value: formatFullDateTime(record.postedAt),
+                              label: record.isCall ? 'Started' : 'Posted',
+                              value: formatFullDateTime(
+                                record.isCall ? record.capturedAt : record.postedAt,
+                              ),
                             ),
+                            if (record.isAnsweredCall && record.removedAt != null) ...[
+                              _MetaDivider(color: ns.borderHairline),
+                              _MetaRow(
+                                label: 'Ended',
+                                value: formatFullDateTime(record.removedAt!),
+                              ),
+                            ],
                             if (record.channelId != null &&
                                 record.channelId!.isNotEmpty) ...[
                               _MetaDivider(color: ns.borderHairline),
@@ -415,11 +491,9 @@ class NotificationDetailSheet extends StatelessWidget {
                                 color: Colors.transparent,
                                 borderRadius: BorderRadius.circular(999),
                                 child: InkWell(
+                                  key: const ValueKey('detail_open_target'),
                                   borderRadius: BorderRadius.circular(999),
-                                  onTap: () {
-                                    Navigator.of(context).pop();
-                                    onFilterByApp();
-                                  },
+                                  onTap: () => _openTarget(context),
                                   child: Padding(
                                     padding: const EdgeInsets.symmetric(
                                       horizontal: 14,
@@ -429,14 +503,14 @@ class NotificationDetailSheet extends StatelessWidget {
                                           MainAxisAlignment.center,
                                       children: [
                                         const Icon(
-                                          Icons.filter_list_rounded,
+                                          Icons.open_in_new_rounded,
                                           size: 17,
                                           color: Colors.white,
                                         ),
                                         const SizedBox(width: 7),
                                         Flexible(
                                           child: Text(
-                                            'All from ${record.appName}',
+                                            'Open in ${record.appName}',
                                             maxLines: 1,
                                             overflow: TextOverflow.ellipsis,
                                             style: const TextStyle(
@@ -722,6 +796,145 @@ class _MetaRow extends StatelessWidget {
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+class _ImageViewerDialog extends StatefulWidget {
+  const _ImageViewerDialog({
+    required this.api,
+    required this.path,
+  });
+
+  final NotistarApi api;
+  final String path;
+
+  @override
+  State<_ImageViewerDialog> createState() => _ImageViewerDialogState();
+}
+
+class _ImageViewerDialogState extends State<_ImageViewerDialog> {
+  bool _saving = false;
+  String? _statusMessage;
+
+  Future<void> _download() async {
+    if (_saving) return;
+    setState(() {
+      _saving = true;
+      _statusMessage = null;
+    });
+    try {
+      final saved = await widget.api.saveNotificationImage(widget.path);
+      if (!mounted) return;
+      setState(() {
+        _saving = false;
+        _statusMessage = saved != null && saved.isNotEmpty
+            ? 'Saved to $saved'
+            : 'Could not save image';
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _saving = false;
+        _statusMessage = 'Could not save image';
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Dialog(
+      backgroundColor: Colors.transparent,
+      insetPadding: const EdgeInsets.all(16),
+      child: SizedBox.expand(
+        child: Stack(
+          alignment: Alignment.center,
+          children: [
+            Center(
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(18),
+                child: InteractiveViewer(
+                  minScale: 0.8,
+                  maxScale: 4.0,
+                  child: Image.file(
+                    File(widget.path),
+                    fit: BoxFit.contain,
+                    errorBuilder: (_, _, _) => const Padding(
+                      padding: EdgeInsets.all(24),
+                      child: Icon(
+                        Icons.broken_image_outlined,
+                        size: 48,
+                        color: Colors.white70,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            Positioned(
+              top: 8,
+              right: 8,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  IconButton.filled(
+                    key: const ValueKey('viewer_download_image'),
+                    tooltip: 'Save image',
+                    style: IconButton.styleFrom(
+                      backgroundColor: Colors.black54,
+                      foregroundColor: Colors.white,
+                    ),
+                    onPressed: _saving ? null : _download,
+                    icon: _saving
+                        ? const SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: Colors.white,
+                            ),
+                          )
+                        : const Icon(Icons.download_rounded),
+                  ),
+                  const SizedBox(width: 8),
+                  IconButton.filled(
+                    tooltip: 'Close',
+                    style: IconButton.styleFrom(
+                      backgroundColor: Colors.black54,
+                      foregroundColor: Colors.white,
+                    ),
+                    onPressed: () => Navigator.of(context).pop(),
+                    icon: const Icon(Icons.close_rounded),
+                  ),
+                ],
+              ),
+            ),
+            if (_statusMessage != null)
+              Positioned(
+                bottom: 14,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 8,
+                  ),
+                  decoration: BoxDecoration(
+                    color: Colors.black87,
+                    borderRadius: BorderRadius.circular(999),
+                    border: Border.all(color: Colors.white24),
+                  ),
+                  child: Text(
+                    _statusMessage!,
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        ),
       ),
     );
   }

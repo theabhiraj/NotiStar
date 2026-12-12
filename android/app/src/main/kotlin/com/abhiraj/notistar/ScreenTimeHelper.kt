@@ -24,17 +24,21 @@ object ScreenTimeHelper {
     @Volatile
     private var lastSyncAtMs: Long = 0L
 
+    @Volatile
+    private var lastActiveForegroundPackages: Set<String> = emptySet()
+
+    fun getActiveForegroundPackages(): Set<String> = lastActiveForegroundPackages
+
     fun isUsageAccessGranted(context: Context): Boolean {
         val appOps = context.getSystemService(Context.APP_OPS_SERVICE) as? AppOpsManager ?: return false
-        val mode = if (Build.VERSION.SDK_INT in Build.VERSION_CODES.Q..35) {
-            @Suppress("DEPRECATION")
+        @Suppress("DEPRECATION")
+        val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             appOps.unsafeCheckOpNoThrow(
                 AppOpsManager.OPSTR_GET_USAGE_STATS,
                 Process.myUid(),
                 context.packageName
             )
         } else {
-            @Suppress("DEPRECATION")
             appOps.checkOpNoThrow(
                 AppOpsManager.OPSTR_GET_USAGE_STATS,
                 Process.myUid(),
@@ -75,10 +79,27 @@ object ScreenTimeHelper {
         return sessions.sumOf { it.durationMs }
     }
 
+    fun getTodayUsageByPackageMap(context: Context): Map<String, Long> {
+        if (!isUsageAccessGranted(context)) return emptyMap()
+        val now = System.currentTimeMillis()
+        if ((now - lastSyncAtMs) >= 2_500L) {
+            syncRecentUsageEventsToDb(context, now, force = false)
+        }
+        val todayStart = normalizeDayStart(now)
+        val sessions = NotificationDatabaseHelper.getInstance(context)
+            .queryScreenSessions(todayStart, now)
+        val usageByPkg = HashMap<String, Long>()
+        for (s in sessions) {
+            usageByPkg[s.packageName] = (usageByPkg[s.packageName] ?: 0L) + s.durationMs
+        }
+        return usageByPkg
+    }
+
     fun getManageableApps(context: Context): List<Map<String, Any?>> {
         val pm = context.packageManager
         val homePackages = resolveHomeLauncherPackages(pm)
         val appGoalMinutes = NotistarPrefs.getAppScreenGoalMinutes(context)
+        val strictPackages = NotistarPrefs.getStrictLimitPackages(context)
         val now = System.currentTimeMillis()
         val todayStart = normalizeDayStart(now)
         val granted = isUsageAccessGranted(context)
@@ -111,7 +132,7 @@ object ScreenTimeHelper {
                 val pkg = info.activityInfo?.packageName ?: continue
                 if (pkg == context.packageName || homePackages.contains(pkg)) continue
                 if (!appsByPkg.containsKey(pkg)) {
-                    appsByPkg[pkg] = info.loadLabel(pm)?.toString() ?: resolveAppName(pm, pkg)
+                    appsByPkg[pkg] = info.loadLabel(pm).toString().ifBlank { resolveAppName(pm, pkg) }
                 }
             }
         } catch (_: Exception) {
@@ -135,6 +156,7 @@ object ScreenTimeHelper {
                     "appName" to label,
                     "durationMs" to (todayUsageByPkg[pkg] ?: 0L),
                     "goalMinutes" to (appGoalMinutes[pkg] ?: 0),
+                    "strictLimitMode" to strictPackages.contains(pkg),
                 )
             }
             .sortedWith(
@@ -152,7 +174,9 @@ object ScreenTimeHelper {
     ) {
         if (!isUsageAccessGranted(context)) return
         val minIntervalMs = if (force) 700L else 2_500L
-        if ((now - lastSyncAtMs) < minIntervalMs && lastSyncAtMs > 0L) return
+        if (lastSyncAtMs > 0L && now >= lastSyncAtMs && (now - lastSyncAtMs) < minIntervalMs) {
+            return
+        }
         val usageStatsManager =
             context.getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager ?: return
         val pm = context.packageManager
@@ -174,7 +198,7 @@ object ScreenTimeHelper {
         fun sessionLabel(pkg: String): String =
             if (homePackages.contains(pkg)) "Home Screen" else appName(pkg)
 
-        val sevenDaysAgo = normalizeDayStart(now) - (7L * DAY_MS)
+        val sevenDaysAgo = addCalendarDays(normalizeDayStart(now), -7)
         val persistedLastSync = NotistarPrefs.getLastScreenSyncAt(context)
         val needsBackfill = !NotistarPrefs.isScreenHabitBackfilled(context)
         val queryStart = if (!needsBackfill && persistedLastSync > 0L) {
@@ -196,7 +220,9 @@ object ScreenTimeHelper {
         val rawSegments = ArrayList<NotificationDatabaseHelper.ScreenSessionRecord>()
         val collectedUnlocks = ArrayList<Long>()
         val resumeTransitions = ArrayList<Pair<Long, String>>()
-        val activeClassesByPkg = HashMap<String, MutableMap<String, Int>>()
+        // Track resumed classes per package as an idempotent Set so duplicate RESUMED
+        // events (e.g. singleTop/relaunch) cannot leak an inflated count across exits.
+        val activeClassesByPkg = HashMap<String, MutableSet<String>>()
         val pkgSessionStart = HashMap<String, Long>()
 
         fun closePackageSession(pkg: String, atTs: Long) {
@@ -262,8 +288,8 @@ object ScreenTimeHelper {
                             }
                         }
                         val classKey = event.className ?: "__default__"
-                        val classCounts = activeClassesByPkg.getOrPut(pkg) { HashMap() }
-                        classCounts[classKey] = (classCounts[classKey] ?: 0) + 1
+                        val classSet = activeClassesByPkg.getOrPut(pkg) { HashSet() }
+                        classSet.add(classKey)
                         if (!pkgSessionStart.containsKey(pkg)) {
                             pkgSessionStart[pkg] = ts
                         }
@@ -277,23 +303,31 @@ object ScreenTimeHelper {
                             closePackageSession(pkg, ts)
                         } else {
                             val classKey = event.className ?: "__default__"
-                            val classCounts = activeClassesByPkg[pkg]
-                            if (classCounts != null) {
-                                val nextCount = (classCounts[classKey] ?: 0) - 1
-                                if (nextCount <= 0) {
-                                    classCounts.remove(classKey)
-                                } else {
-                                    classCounts[classKey] = nextCount
-                                }
-                                if (classCounts.isEmpty()) {
+                            val classSet = activeClassesByPkg[pkg]
+                            if (classSet != null) {
+                                classSet.remove(classKey)
+                                if (classSet.isEmpty()) {
                                     closePackageSession(pkg, ts)
                                 }
                             }
                         }
                     }
+                } else if (isForceTeardownEvent(type)) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                        pkg != null &&
+                        isHomeOrTrackableApp(pkg)
+                    ) {
+                        val classKey = event.className ?: "__default__"
+                        val classSet = activeClassesByPkg[pkg]
+                        if (classSet != null && classSet.remove(classKey)) {
+                            if (classSet.isEmpty()) {
+                                closePackageSession(pkg, ts)
+                            }
+                        }
+                    }
                 } else if (isScreenInteractiveEvent(type)) {
                     screenAwakeStart = ts
-                    awakeUnlocked = false
+                    awakeUnlocked = isDeviceLocked == false
                     awakeSawActivity = pkgSessionStart.isNotEmpty()
                 } else if (isScreenNonInteractiveEvent(type)) {
                     closeActiveForeground(ts)
@@ -333,6 +367,7 @@ object ScreenTimeHelper {
                 }
             }
 
+            lastActiveForegroundPackages = HashSet(pkgSessionStart.keys)
             closeActiveForeground(now)
 
             val mergedSessions = mergeIntraPackageSessions(rawSegments, resumeTransitions)
@@ -370,11 +405,12 @@ object ScreenTimeHelper {
         val selectedStart = if (requestedDayStartMs != null) {
             minOf(normalizeDayStart(requestedDayStartMs), todayStart)
         } else {
-            todayStart - (dayOffset.coerceIn(0, 3650).toLong() * DAY_MS)
+            addCalendarDays(todayStart, -dayOffset.coerceIn(0, 3650))
         }
-        val computedOffset = ((todayStart - selectedStart) / DAY_MS).toInt().coerceAtLeast(0)
+        val computedOffset = daysBetweenCalendarDays(selectedStart, todayStart).coerceAtLeast(0)
         val isToday = computedOffset == 0
-        val selectedEnd = if (isToday) now else (selectedStart + DAY_MS - 1L)
+        val nextDayStart = addCalendarDays(selectedStart, 1)
+        val selectedEnd = if (isToday) now else (nextDayStart - 1L)
 
         // Sync recent UsageStats events into permanent SQLite archive first.
         if (granted) {
@@ -387,9 +423,9 @@ object ScreenTimeHelper {
         val dayEnds = LongArray(7)
         for (idx in 0 until 7) {
             val daysBeforeAnchor = 6 - idx
-            val start = barAnchorStart - (daysBeforeAnchor.toLong() * DAY_MS)
+            val start = addCalendarDays(barAnchorStart, -daysBeforeAnchor)
             dayStarts[idx] = start
-            dayEnds[idx] = if (start == todayStart) now else (start + DAY_MS - 1L)
+            dayEnds[idx] = if (start == todayStart) now else (addCalendarDays(start, 1) - 1L)
         }
 
         val ignored = NotistarPrefs.getIgnoredPackages(context)
@@ -402,6 +438,7 @@ object ScreenTimeHelper {
         val notifCount = notifCountsByPkg.values.sum().toLong()
         val dailyGoalMinutes = NotistarPrefs.getDailyScreenGoalMinutes(context)
         val appGoalMinutes = NotistarPrefs.getAppScreenGoalMinutes(context)
+        val strictLimitPackages = NotistarPrefs.getStrictLimitPackages(context)
         val earliestRecordedAt = dbHelper.getEarliestScreenActivityAt()
 
         if (!granted) {
@@ -488,15 +525,25 @@ object ScreenTimeHelper {
             selectedAppSessions.map { it.startAt to it.endAt }
         )
         var selectedTotalMs = 0L
+        val hourCal = Calendar.getInstance()
         for ((ivStart, ivEnd) in mergedAppIntervals) {
             selectedTotalMs += (ivEnd - ivStart)
             var cursor = ivStart
             while (cursor < ivEnd) {
-                val hourIdx = ((cursor - selectedStart) / HOUR_MS).toInt().coerceIn(0, 23)
-                val nextHourBoundary = selectedStart + ((hourIdx + 1L) * HOUR_MS)
+                hourCal.timeInMillis = cursor
+                val hourIdx = hourCal.get(Calendar.HOUR_OF_DAY).coerceIn(0, 23)
+                hourCal.set(Calendar.MINUTE, 0)
+                hourCal.set(Calendar.SECOND, 0)
+                hourCal.set(Calendar.MILLISECOND, 0)
+                hourCal.add(Calendar.HOUR_OF_DAY, 1)
+                val nextHourBoundary = hourCal.timeInMillis
                 val sliceEnd = minOf(ivEnd, nextHourBoundary)
-                hourlyMs[hourIdx] += (sliceEnd - cursor)
-                cursor = sliceEnd
+                if (sliceEnd > cursor) {
+                    hourlyMs[hourIdx] += (sliceEnd - cursor)
+                    cursor = sliceEnd
+                } else {
+                    break
+                }
             }
         }
 
@@ -547,23 +594,41 @@ object ScreenTimeHelper {
         for (idx in 0 until 7) {
             if (dailyTotalMs[idx] == 0L && usageStatsManager != null) {
                 try {
-                    val aggMap: Map<String, UsageStats>? =
-                        usageStatsManager.queryAndAggregateUsageStats(dayStarts[idx], dayEnds[idx])
-                    if (!aggMap.isNullOrEmpty()) {
-                        var fallbackSum = 0L
-                        for ((pkg, stats) in aggMap) {
+                    val dailyStats = usageStatsManager.queryUsageStats(
+                        UsageStatsManager.INTERVAL_DAILY,
+                        dayStarts[idx],
+                        dayEnds[idx]
+                    )
+                    if (!dailyStats.isNullOrEmpty()) {
+                        val perPkgMs = HashMap<String, Long>()
+                        for (stats in dailyStats) {
+                            val pkg = stats.packageName ?: continue
                             if (!isTrackableApp(pkg)) continue
-                            val fgMs = stats.totalTimeInForeground
+                            val span = stats.lastTimeStamp - stats.firstTimeStamp
+                            // Skip compacted multi-day weekly/monthly buckets on old history dates.
+                            if (span > DAY_MS + (6L * HOUR_MS)) continue
+                            if (stats.lastTimeUsed < dayStarts[idx] ||
+                                stats.lastTimeUsed > dayEnds[idx] ||
+                                stats.lastTimeStamp <= dayStarts[idx] + HOUR_MS ||
+                                stats.firstTimeStamp >= dayEnds[idx] ||
+                                stats.firstTimeStamp < dayStarts[idx] - (12L * HOUR_MS)
+                            ) {
+                                continue
+                            }
+                            val fgMs = stats.totalTimeInForeground.coerceIn(0L, DAY_MS)
                             if (fgMs >= 1000L) {
-                                fallbackSum += fgMs
-                                if (dayStarts[idx] == selectedStart && selectedAppSessions.isEmpty()) {
-                                    selectedAppDurations[pkg] = fgMs
-                                }
+                                perPkgMs[pkg] = minOf(DAY_MS, (perPkgMs[pkg] ?: 0L) + fgMs)
                             }
                         }
-                        dailyTotalMs[idx] = fallbackSum
-                        if (dayStarts[idx] == selectedStart && selectedTotalMs == 0L) {
-                            selectedTotalMs = fallbackSum
+                        if (perPkgMs.isNotEmpty()) {
+                            val fallbackSum = perPkgMs.values.sum().coerceAtMost(DAY_MS)
+                            if (dayStarts[idx] == selectedStart && selectedAppSessions.isEmpty()) {
+                                selectedAppDurations.putAll(perPkgMs)
+                            }
+                            dailyTotalMs[idx] = fallbackSum
+                            if (dayStarts[idx] == selectedStart && selectedTotalMs == 0L) {
+                                selectedTotalMs = fallbackSum
+                            }
                         }
                     }
                 } catch (_: Exception) {
@@ -575,7 +640,7 @@ object ScreenTimeHelper {
         val shortDateFmt = SimpleDateFormat("d/M", Locale.getDefault())
         val dailyList = ArrayList<Map<String, Any?>>(7)
         for (idx in 0 until 7) {
-            val offsetFromToday = ((todayStart - dayStarts[idx]) / DAY_MS).toInt().coerceAtLeast(0)
+            val offsetFromToday = daysBetweenCalendarDays(dayStarts[idx], todayStart).coerceAtLeast(0)
             val label = when {
                 dayStarts[idx] == todayStart -> "Today"
                 computedOffset >= 7 -> shortDateFmt.format(Date(dayStarts[idx]))
@@ -608,7 +673,8 @@ object ScreenTimeHelper {
                     "launchCount" to (selectedAppLaunches[pkg] ?: 0),
                     "longestSessionMs" to (selectedAppLongestSession[pkg] ?: 0L),
                     "notificationCount" to appNotifs,
-                    "goalMinutes" to (appGoalMinutes[pkg] ?: 0)
+                    "goalMinutes" to (appGoalMinutes[pkg] ?: 0),
+                    "strictLimitMode" to strictLimitPackages.contains(pkg)
                 )
             }
             .sortedByDescending { (it["durationMs"] as Long) }
@@ -682,6 +748,24 @@ object ScreenTimeHelper {
         return cal.timeInMillis
     }
 
+    private fun addCalendarDays(dayStartMs: Long, deltaDays: Int): Long {
+        val cal = Calendar.getInstance().apply {
+            timeInMillis = dayStartMs
+            add(Calendar.DAY_OF_YEAR, deltaDays)
+            set(Calendar.HOUR_OF_DAY, 0)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+        return cal.timeInMillis
+    }
+
+    private fun daysBetweenCalendarDays(earlierDayStartMs: Long, laterDayStartMs: Long): Int {
+        if (laterDayStartMs <= earlierDayStartMs) return 0
+        // Adding 12 hours before integer division absorbs +/- 1h DST shifts cleanly.
+        return ((laterDayStartMs - earlierDayStartMs + (12L * HOUR_MS)) / DAY_MS).toInt()
+    }
+
     private fun emptyReport(
         usageAccessGranted: Boolean,
         appBlockerEnabled: Boolean,
@@ -698,7 +782,7 @@ object ScreenTimeHelper {
         val dayFmt = SimpleDateFormat("EEE", Locale.getDefault())
         val dailyList = ArrayList<Map<String, Any?>>(7)
         for (idx in 0 until 7) {
-            val offsetFromToday = ((todayStart - dayStarts[idx]) / DAY_MS).toInt().coerceAtLeast(0)
+            val offsetFromToday = daysBetweenCalendarDays(dayStarts[idx], todayStart).coerceAtLeast(0)
             dailyList.add(
                 mapOf(
                     "dayOffset" to offsetFromToday,
@@ -777,6 +861,14 @@ object ScreenTimeHelper {
         }
         @Suppress("DEPRECATION")
         return eventType == UsageEvents.Event.MOVE_TO_BACKGROUND
+    }
+
+    private fun isForceTeardownEvent(eventType: Int): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            return eventType == UsageEvents.Event.ACTIVITY_STOPPED ||
+                eventType == EVENT_ACTIVITY_DESTROYED
+        }
+        return false
     }
 
     private fun isDeviceLifecycleBoundaryEvent(eventType: Int): Boolean {
@@ -991,6 +1083,7 @@ object ScreenTimeHelper {
         "com.motorola.launcher3",
     )
 
+    private const val EVENT_ACTIVITY_DESTROYED = 24
     private const val HOUR_MS = 60L * 60L * 1000L
     private const val DAY_MS = 24L * HOUR_MS
 }

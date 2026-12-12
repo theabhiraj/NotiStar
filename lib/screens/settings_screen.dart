@@ -1,5 +1,6 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 
 import '../models/notification_models.dart';
 import '../services/notistar_bridge.dart';
@@ -7,7 +8,9 @@ import '../theme/notistar_theme.dart';
 import '../utils/formatters.dart';
 import '../utils/search_matcher.dart';
 import '../widgets/app_icon_avatar.dart';
+import '../widgets/notification_copy_sheet.dart';
 import '../widgets/notification_tile.dart';
+import 'storage_manager_screen.dart';
 
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({
@@ -35,29 +38,60 @@ class SettingsScreen extends StatefulWidget {
 
 class _SettingsScreenState extends State<SettingsScreen> {
   late CaptureSettings _settings;
-  late ServiceStatus _status;
+  // late ServiceStatus _status;
   late ArchiveStats _stats;
+  int _dbTapCount = 0;
+  Timer? _dbTapResetTimer;
 
   @override
   void initState() {
     super.initState();
     _settings = widget.initialSettings;
-    _status = widget.initialStatus;
+    // _status = widget.initialStatus;
     _stats = widget.initialStats;
     _reload();
+  }
+
+  @override
+  void dispose() {
+    _dbTapResetTimer?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _onDbSizeTap() async {
+    _dbTapResetTimer?.cancel();
+    _dbTapCount += 1;
+    if (_dbTapCount >= 3) {
+      _dbTapCount = 0;
+      await Navigator.of(context).push<void>(
+        MaterialPageRoute<void>(
+          builder: (_) => StorageManagerScreen(
+            api: widget.api,
+            onChanged: () async {
+              await Future.wait([_reload(), widget.onChanged()]);
+            },
+          ),
+        ),
+      );
+      if (mounted) {
+        await Future.wait([_reload(), widget.onChanged()]);
+      }
+      return;
+    }
+    _dbTapResetTimer = Timer(const Duration(milliseconds: 1800), () {
+      _dbTapCount = 0;
+    });
   }
 
   Future<void> _reload() async {
     final results = await Future.wait([
       widget.api.getSettings(),
-      widget.api.getStatus(),
       widget.api.getStats(),
     ]);
     if (!mounted) return;
     setState(() {
       _settings = results[0] as CaptureSettings;
-      _status = results[1] as ServiceStatus;
-      _stats = results[2] as ArchiveStats;
+      _stats = results[1] as ArchiveStats;
     });
   }
 
@@ -299,8 +333,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final current =
         FeedSearchFilters.normalizeDefaultFilter(_settings.defaultFeedFilter);
     final orderedOptions = [
-      ...options.where((o) => o.key == current),
-      ...options.where((o) => o.key != current),
+      ...options.where((o) => o.key == 'all'),
+      if (current != 'all') ...options.where((o) => o.key == current),
+      ...options.where((o) => o.key != 'all' && o.key != current),
     ];
 
     final selected = await showModalBottomSheet<String>(
@@ -337,7 +372,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ),
                 const SizedBox(height: 4),
                 Text(
-                  'The active default is placed first with a dot in Feed and opens on launch.',
+                  'All stays first; the active default has a dot and opens on launch.',
                   style: TextStyle(
                     fontSize: 12.5,
                     color: ns.inkSecondary,
@@ -558,6 +593,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       label: 'DB Size',
                       value: formatBytes(_stats.dbSizeBytes),
                       fill: ns.surfaceInput,
+                      onTap: _onDbSizeTap,
                     ),
                   ],
                 ),
@@ -630,28 +666,30 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     await widget.onChanged();
                   },
                 ),
-                Divider(height: 1, indent: 16, endIndent: 16, color: ns.borderHairline),
-                SwitchListTile(
-                  title: const Text('Keep-alive foreground service'),
-                  subtitle: Text(
-                    _status.keepAliveRunning
-                        ? 'Running silent notification so OEMs do not kill NotiStar'
-                        : 'Shows a silent persistent notification so OEMs do not kill NotiStar',
-                  ),
-                  value: _settings.keepAliveEnabled,
-                  onChanged: (val) async {
-                    final updated =
-                        await widget.api.updateSettings(keepAliveEnabled: val);
-                    final status = await widget.api.getStatus();
-                    if (mounted) {
-                      setState(() {
-                        _settings = updated;
-                        _status = status;
-                      });
-                    }
-                    await widget.onChanged();
-                  },
-                ),
+                // Temporarily disabled while keep-alive foreground notification is paused;
+                // uncomment below (and in NotistarKeepAliveService.kt) if needed in future:
+                // Divider(height: 1, indent: 16, endIndent: 16, color: ns.borderHairline),
+                // SwitchListTile(
+                //   title: const Text('Keep-alive foreground service'),
+                //   subtitle: Text(
+                //     _status.keepAliveRunning
+                //         ? 'Running silent notification so OEMs do not kill NotiStar'
+                //         : 'Shows a silent persistent notification so OEMs do not kill NotiStar',
+                //   ),
+                //   value: _settings.keepAliveEnabled,
+                //   onChanged: (val) async {
+                //     final updated =
+                //         await widget.api.updateSettings(keepAliveEnabled: val);
+                //     final status = await widget.api.getStatus();
+                //     if (mounted) {
+                //       setState(() {
+                //         _settings = updated;
+                //         _status = status;
+                //       });
+                //     }
+                //     await widget.onChanged();
+                //   },
+                // ),
               ],
             ),
           ),
@@ -866,57 +904,65 @@ class _StatBox extends StatelessWidget {
     required this.value,
     required this.fill,
     this.trailingIcon,
+    this.onTap,
   });
 
   final String label;
   final String value;
   final Color fill;
   final Widget? trailingIcon;
+  final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
     final ns = context.nsColors;
     return Expanded(
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-        decoration: BoxDecoration(
-          color: fill,
+      child: Material(
+        color: fill,
+        shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(14),
-          border: Border.all(color: ns.borderHairline, width: 0.85),
+          side: BorderSide(color: ns.borderHairline, width: 0.85),
         ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onTap,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
+                Row(
+                  children: [
+                    Text(
+                      label,
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
+                        color: ns.inkSecondary,
+                      ),
+                    ),
+                    if (trailingIcon != null) ...[
+                      const Spacer(),
+                      trailingIcon!,
+                    ],
+                  ],
+                ),
+                const SizedBox(height: 4),
                 Text(
-                  label,
+                  value,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
                   style: TextStyle(
-                    fontSize: 11.5,
-                    fontWeight: FontWeight.w600,
-                    color: ns.inkSecondary,
+                    fontSize: 21,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: -0.3,
+                    color: ns.inkPrimary,
+                    fontFeatures: const [FontFeature.tabularFigures()],
                   ),
                 ),
-                if (trailingIcon != null) ...[
-                  const Spacer(),
-                  trailingIcon!,
-                ],
               ],
             ),
-            const SizedBox(height: 4),
-            Text(
-              value,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontSize: 21,
-                fontWeight: FontWeight.w700,
-                letterSpacing: -0.3,
-                color: ns.inkPrimary,
-                fontFeatures: const [FontFeature.tabularFigures()],
-              ),
-            ),
-          ],
+          ),
         ),
       ),
     );
@@ -979,14 +1025,7 @@ class _MutedAppNotificationsSheetState
   }
 
   Future<void> _copyRecord(NotificationRecord record) async {
-    final text = [record.displayTitle, record.displayBody]
-        .where((s) => s.trim().isNotEmpty)
-        .join('\n');
-    await Clipboard.setData(ClipboardData(text: text));
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('Copied to clipboard')),
-    );
+    await showNotificationCopySheet(context, record);
   }
 
   @override

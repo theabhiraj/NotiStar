@@ -82,8 +82,13 @@ class _ScreenTimeTabState extends State<ScreenTimeTab> {
   }
 
   int _computeSevenDayAverageMs() {
-    final active =
-        widget.report.dailyTotals.where((d) => d.totalMs > 0).toList();
+    // Exclude partial Today when completed previous days exist so morning sessions don't skew baseline.
+    final completedPast = widget.report.dailyTotals
+        .where((d) => d.dayOffset > 0 && d.totalMs > 0)
+        .toList();
+    final active = completedPast.isNotEmpty
+        ? completedPast
+        : widget.report.dailyTotals.where((d) => d.totalMs > 0).toList();
     if (active.isEmpty) return 0;
     final sum = active.fold<int>(0, (acc, d) => acc + d.totalMs);
     return sum ~/ active.length;
@@ -2787,20 +2792,38 @@ class _ScreenTimeTabState extends State<ScreenTimeTab> {
                         Row(
                           children: [
                             Expanded(
-                              child: Text(
-                                'Strict lock (hide 5m snooze)',
-                                style: theme.textTheme.bodySmall?.copyWith(
-                                  color: cs.onSurfaceVariant,
-                                ),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    'Strict lock (hide 5m snooze)',
+                                    style: theme.textTheme.bodySmall?.copyWith(
+                                      color: cs.onSurfaceVariant,
+                                    ),
+                                  ),
+                                  if (widget.report.strictLimitMode)
+                                    Text(
+                                      'Global strict lock active in App Limits',
+                                      style: theme.textTheme.labelSmall?.copyWith(
+                                        color: cs.onSurfaceVariant,
+                                      ),
+                                    ),
+                                ],
                               ),
                             ),
                             Switch(
-                              value: widget.report.strictLimitMode,
-                              onChanged: (val) async {
-                                Navigator.of(ctx).pop();
-                                await widget.api.setStrictLimitMode(val);
-                                await widget.onRefresh();
-                              },
+                              value: widget.report.strictLimitMode ||
+                                  app.strictLimitMode,
+                              onChanged: widget.report.strictLimitMode
+                                  ? null
+                                  : (val) async {
+                                      Navigator.of(ctx).pop();
+                                      await widget.api.setStrictLimitMode(
+                                        val,
+                                        packageName: app.packageName,
+                                      );
+                                      await widget.onRefresh();
+                                    },
                             ),
                           ],
                         ),

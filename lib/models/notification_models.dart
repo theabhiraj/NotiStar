@@ -22,6 +22,8 @@ class NotificationRecord {
     required this.isStarred,
     this.isDeletedNotice = false,
     this.deletedOriginalText,
+    this.imagePath,
+    this.actionUri,
   });
 
   final int id;
@@ -44,6 +46,8 @@ class NotificationRecord {
   final bool isStarred;
   final bool isDeletedNotice;
   final String? deletedOriginalText;
+  final String? imagePath;
+  final String? actionUri;
 
   String get displayTitle {
     if (title != null && title!.trim().isNotEmpty) return title!.trim();
@@ -84,9 +88,23 @@ class NotificationRecord {
         combined.contains('incoming call') ||
         combined.contains('incoming voice call') ||
         combined.contains('incoming video call') ||
+        combined.contains('outgoing call') ||
+        combined.contains('whatsapp call') ||
+        combined.contains('telegram call') ||
+        combined.contains('instagram call') ||
+        combined.contains('messenger call') ||
         combined.contains('voice call') ||
         combined.contains('video call') ||
         combined.contains('audio call') ||
+        combined.contains('group call') ||
+        combined.contains('voice connected') ||
+        combined.contains('ongoing meeting') ||
+        combined.contains('voice chat') ||
+        combined.contains('video chat') ||
+        combined.contains('in a call') ||
+        combined.contains('in call') ||
+        combined.contains('tap to return to call') ||
+        combined.contains('call ended') ||
         combined.contains('call declined') ||
         combined.contains('declined call') ||
         combined.contains('ongoing call');
@@ -125,13 +143,26 @@ class NotificationRecord {
         combined.contains('in call') ||
         combined.contains('active call') ||
         combined.contains('connected') ||
-        combined.contains('on call');
+        combined.contains('on call') ||
+        combined.contains('tap to return') ||
+        combined.contains('in progress');
     if (isActive) return false;
     return combined.contains('incoming') ||
         combined.contains('ringing') ||
         combined.contains('dialing') ||
-        combined.contains('calling');
+        combined.contains('calling') ||
+        combined.contains('connecting') ||
+        combined.contains('reconnecting') ||
+        combined.contains('waiting');
   }
+
+  bool get isLiveOngoingCall =>
+      isCall &&
+      isOngoing &&
+      removedAt == null &&
+      !isMissedOrUnansweredCall &&
+      !isRingingOrDialingCall &&
+      !isCallLogRecord;
 
   bool get isAnsweredCall {
     if (!isCall || isMissedOrUnansweredCall || isRingingOrDialingCall) {
@@ -180,6 +211,8 @@ class NotificationRecord {
       isStarred: isStarred ?? this.isStarred,
       isDeletedNotice: isDeletedNotice,
       deletedOriginalText: deletedOriginalText,
+      imagePath: imagePath,
+      actionUri: actionUri,
     );
   }
 
@@ -205,6 +238,8 @@ class NotificationRecord {
       isStarred: map['isStarred'] == true,
       isDeletedNotice: map['isDeletedNotice'] == true,
       deletedOriginalText: map['deletedOriginalText'] as String?,
+      imagePath: map['imagePath'] as String?,
+      actionUri: map['actionUri'] as String?,
     );
   }
 }
@@ -244,6 +279,9 @@ class ArchiveStats {
     this.oldestAt,
     this.newestAt,
     required this.dbSizeBytes,
+    this.dbFileBytes = 0,
+    this.imageBytes = 0,
+    this.imageCount = 0,
   });
 
   final int totalCount;
@@ -253,6 +291,9 @@ class ArchiveStats {
   final int? oldestAt;
   final int? newestAt;
   final int dbSizeBytes;
+  final int dbFileBytes;
+  final int imageBytes;
+  final int imageCount;
 
   static const empty = ArchiveStats(
     totalCount: 0,
@@ -271,6 +312,9 @@ class ArchiveStats {
       oldestAt: (map['oldestAt'] as num?)?.toInt(),
       newestAt: (map['newestAt'] as num?)?.toInt(),
       dbSizeBytes: (map['dbSizeBytes'] as num?)?.toInt() ?? 0,
+      dbFileBytes: (map['dbFileBytes'] as num?)?.toInt() ?? 0,
+      imageBytes: (map['imageBytes'] as num?)?.toInt() ?? 0,
+      imageCount: (map['imageCount'] as num?)?.toInt() ?? 0,
     );
   }
 }
@@ -595,6 +639,7 @@ class ScreenTimeAppUsage {
     this.longestSessionMs = 0,
     this.notificationCount = 0,
     this.goalMinutes = 0,
+    this.strictLimitMode = false,
   });
 
   final String packageName;
@@ -604,6 +649,7 @@ class ScreenTimeAppUsage {
   final int longestSessionMs;
   final int notificationCount;
   final int goalMinutes;
+  final bool strictLimitMode;
 
   factory ScreenTimeAppUsage.fromMap(Map<dynamic, dynamic> map) {
     return ScreenTimeAppUsage(
@@ -614,6 +660,7 @@ class ScreenTimeAppUsage {
       longestSessionMs: (map['longestSessionMs'] as num?)?.toInt() ?? 0,
       notificationCount: (map['notificationCount'] as num?)?.toInt() ?? 0,
       goalMinutes: (map['goalMinutes'] as num?)?.toInt() ?? 0,
+      strictLimitMode: map['strictLimitMode'] == true,
     );
   }
 }
@@ -776,6 +823,104 @@ class ScreenTimeReport {
           .map(ScreenTimeSession.fromMap)
           .toList(),
       unlocks: rawUnlocks.map((e) => (e as num?)?.toInt() ?? 0).toList(),
+    );
+  }
+}
+
+class StorageAppInfo {
+  const StorageAppInfo({
+    required this.packageName,
+    required this.appName,
+    required this.totalCount,
+    required this.starredCount,
+    this.imageCount = 0,
+    this.latestAt = 0,
+    this.oldestAt = 0,
+  });
+
+  final String packageName;
+  final String appName;
+  final int totalCount;
+  final int starredCount;
+  final int imageCount;
+  final int latestAt;
+  final int oldestAt;
+
+  factory StorageAppInfo.fromMap(Map<dynamic, dynamic> map) {
+    return StorageAppInfo(
+      packageName: (map['packageName'] as String?) ?? '',
+      appName: (map['appName'] as String?) ?? 'Unknown App',
+      totalCount: (map['totalCount'] as num?)?.toInt() ?? 0,
+      starredCount: (map['starredCount'] as num?)?.toInt() ?? 0,
+      imageCount: (map['imageCount'] as num?)?.toInt() ?? 0,
+      latestAt: (map['latestAt'] as num?)?.toInt() ?? 0,
+      oldestAt: (map['oldestAt'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+class StorageBreakdown {
+  const StorageBreakdown({
+    required this.dbFileBytes,
+    required this.imageBytes,
+    required this.imageCount,
+    required this.totalSizeBytes,
+    required this.totalCount,
+    required this.starredCount,
+    required this.todayCount,
+    required this.apps,
+  });
+
+  final int dbFileBytes;
+  final int imageBytes;
+  final int imageCount;
+  final int totalSizeBytes;
+  final int totalCount;
+  final int starredCount;
+  final int todayCount;
+  final List<StorageAppInfo> apps;
+
+  static const empty = StorageBreakdown(
+    dbFileBytes: 0,
+    imageBytes: 0,
+    imageCount: 0,
+    totalSizeBytes: 0,
+    totalCount: 0,
+    starredCount: 0,
+    todayCount: 0,
+    apps: [],
+  );
+
+  factory StorageBreakdown.fromMap(Map<dynamic, dynamic> map) {
+    final rawApps = map['apps'] as List? ?? const [];
+    return StorageBreakdown(
+      dbFileBytes: (map['dbFileBytes'] as num?)?.toInt() ?? 0,
+      imageBytes: (map['imageBytes'] as num?)?.toInt() ?? 0,
+      imageCount: (map['imageCount'] as num?)?.toInt() ?? 0,
+      totalSizeBytes: (map['totalSizeBytes'] as num?)?.toInt() ?? 0,
+      totalCount: (map['totalCount'] as num?)?.toInt() ?? 0,
+      starredCount: (map['starredCount'] as num?)?.toInt() ?? 0,
+      todayCount: (map['todayCount'] as num?)?.toInt() ?? 0,
+      apps: rawApps.whereType<Map>().map(StorageAppInfo.fromMap).toList(),
+    );
+  }
+}
+
+class StorageDeletePreview {
+  const StorageDeletePreview({
+    required this.count,
+    required this.imageCount,
+  });
+
+  final int count;
+  final int imageCount;
+
+  static const empty = StorageDeletePreview(count: 0, imageCount: 0);
+
+  factory StorageDeletePreview.fromMap(Map<dynamic, dynamic> map) {
+    return StorageDeletePreview(
+      count: (map['count'] as num?)?.toInt() ?? 0,
+      imageCount: (map['imageCount'] as num?)?.toInt() ?? 0,
     );
   }
 }

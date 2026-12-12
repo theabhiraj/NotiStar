@@ -6,6 +6,7 @@ import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.os.Build
@@ -49,7 +50,11 @@ class AppLimitBlockedActivity : Activity() {
         blockedPackage = intent.getStringExtra(NotistarAppBlockerService.EXTRA_BLOCKED_PACKAGE) ?: ""
         val usedMs = intent.getLongExtra(NotistarAppBlockerService.EXTRA_USED_MS, 0L)
         val limitMinutes = intent.getIntExtra(NotistarAppBlockerService.EXTRA_LIMIT_MINUTES, 0)
-        val strictMode = NotistarPrefs.isStrictLimitMode(this)
+        val strictMode = if (blockedPackage.isNotEmpty()) {
+            NotistarPrefs.isStrictLimitModeForPackage(this, blockedPackage)
+        } else {
+            NotistarPrefs.isStrictLimitMode(this)
+        }
 
         val appName = try {
             val info = packageManager.getApplicationInfo(blockedPackage, 0)
@@ -280,8 +285,13 @@ class AppLimitBlockedActivity : Activity() {
 
     private fun applySystemBars(isDark: Boolean) {
         val barColor = Color.parseColor(if (isDark) "#090D14" else "#F6F7FA")
-        window.statusBarColor = barColor
-        window.navigationBarColor = barColor
+        window.setBackgroundDrawable(ColorDrawable(barColor))
+        if (Build.VERSION.SDK_INT < 35) {
+            @Suppress("DEPRECATION")
+            window.statusBarColor = barColor
+            @Suppress("DEPRECATION")
+            window.navigationBarColor = barColor
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             window.insetsController?.setSystemBarsAppearance(
                 if (isDark) 0 else (WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS),
@@ -290,6 +300,7 @@ class AppLimitBlockedActivity : Activity() {
         } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             @Suppress("DEPRECATION")
             var flags = window.decorView.systemUiVisibility
+            @Suppress("DEPRECATION")
             flags = if (isDark) {
                 flags and View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR.inv()
             } else {

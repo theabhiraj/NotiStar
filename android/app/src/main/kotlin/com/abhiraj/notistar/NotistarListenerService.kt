@@ -1,6 +1,7 @@
 package com.abhiraj.notistar
 
 import android.app.Notification
+import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -16,6 +17,7 @@ import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import java.security.MessageDigest
+import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 
@@ -43,19 +45,35 @@ class NotistarListenerService : NotificationListenerService() {
             }
         }
         NotistarEventBus.emitServiceStatusChanged(true)
-        if (NotistarPrefs.isKeepAliveEnabled(applicationContext)) {
-            NotistarKeepAliveService.startIfPermitted(applicationContext)
-        }
+        // Keep-alive foreground notification commented out for now; uncomment to re-enable:
+        // if (NotistarPrefs.isKeepAliveEnabled(applicationContext)) {
+        //     NotistarKeepAliveService.startIfPermitted(applicationContext)
+        // }
+        NotistarKeepAliveService.stop(applicationContext)
         registerCallLogObserverIfPermitted()
         submitDbTask {
             CallLogSyncHelper.syncRecentCalls(applicationContext, limit = 50)
         }
-        try {
-            activeNotifications?.forEach { sbn ->
-                processPostedNotification(sbn)
-            }
+        val currentActive = try {
+            activeNotifications
         } catch (_: Exception) {
-            // Ignore if active notifications cannot be queried yet
+            null
+        }
+        if (currentActive != null) {
+            val activeKeys = currentActive.mapNotNull { it.key }.toSet()
+            submitDbTask {
+                try {
+                    val closed = NotificationDatabaseHelper.getInstance(applicationContext)
+                        .reconcileStaleOngoingCalls(activeKeys, System.currentTimeMillis())
+                    for (row in closed) {
+                        NotistarEventBus.emitNotificationUpdated(row)
+                    }
+                } catch (_: Exception) {
+                }
+            }
+            for (sbn in currentActive) {
+                processPostedNotification(sbn, fromInitialSync = true)
+            }
         }
     }
 
@@ -69,9 +87,10 @@ class NotistarListenerService : NotificationListenerService() {
     override fun onTaskRemoved(rootIntent: Intent?) {
         super.onTaskRemoved(rootIntent)
         requestRebindIfNeeded(applicationContext)
-        if (NotistarPrefs.isKeepAliveEnabled(applicationContext)) {
-            NotistarKeepAliveService.startIfPermitted(applicationContext)
-        }
+        // Keep-alive foreground notification commented out for now; uncomment to re-enable:
+        // if (NotistarPrefs.isKeepAliveEnabled(applicationContext)) {
+        //     NotistarKeepAliveService.startIfPermitted(applicationContext)
+        // }
     }
 
     override fun onDestroy() {
@@ -117,7 +136,10 @@ class NotistarListenerService : NotificationListenerService() {
         processPostedNotification(sbn)
     }
 
-    private fun processPostedNotification(sbn: StatusBarNotification?) {
+    private fun processPostedNotification(
+        sbn: StatusBarNotification?,
+        fromInitialSync: Boolean = false,
+    ) {
         if (sbn == null) return
         val rawPkg = sbn.packageName ?: return
         if (rawPkg == applicationContext.packageName) return
@@ -127,6 +149,11 @@ class NotistarListenerService : NotificationListenerService() {
         if (!NotistarPrefs.isCaptureEnabled(ctx)) return
 
         val notification = sbn.notification ?: return
+        val contentIntent = notification.contentIntent
+        val keyForIntent = sbn.key
+        if (!keyForIntent.isNullOrEmpty() && contentIntent != null) {
+            cacheContentIntent(keyForIntent, contentIntent)
+        }
         val isOngoing = (notification.flags and Notification.FLAG_ONGOING_EVENT) != 0 || !sbn.isClearable
         val isGroupSummary = (notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0
         if (isGroupSummary) return
@@ -157,26 +184,95 @@ class NotistarListenerService : NotificationListenerService() {
         val conversationTitle = extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE)?.toString()?.trim()?.takeIf { it.isNotEmpty() }
 
         val category = notification.category
-        val isCall = category == Notification.CATEGORY_CALL
+        val showChronometer = extras.getBoolean(Notification.EXTRA_SHOW_CHRONOMETER, false)
+        val isCallLike = isCallLikeNotification(pkg, notification, extras, title, rawText, bigText, showChronometer)
+        val effectiveCategory = if (isCallLike) Notification.CATEGORY_CALL else category
+        val isCall = effectiveCategory == Notification.CATEGORY_CALL
         val text = rawText ?: if (isCall) subText ?: "Call" else null
+        val extractedMedia = if (!isOngoing || isCallLike) {
+            NotificationImageHelper.extractNotificationImage(
+                context = ctx,
+                sbn = sbn,
+                notification = notification,
+                extras = extras,
+                title = title,
+                text = text,
+            )
+        } else {
+            null
+        }
 
-        if (title == null && text == null && bigText == null) {
+        if (title == null && text == null && bigText == null && extractedMedia == null) {
             return
         }
 
         val notificationKey = sbn.key
         val channelId = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) notification.channelId else null
-        val postedAt = sbn.postTime.takeIf { it > 0 } ?: System.currentTimeMillis()
-        val capturedAt = System.currentTimeMillis()
+        val rawPostedAt = sbn.postTime.takeIf { it > 0 } ?: System.currentTimeMillis()
+        val nowCapturedAt = System.currentTimeMillis()
+        val notifWhen = notification.`when`
+        val useChronometerWhen = isCall &&
+            isOngoing &&
+            !isRingingOrWaitingPhrase(title, text, bigText) &&
+            (showChronometer || category == Notification.CATEGORY_CALL) &&
+            notifWhen > 0L &&
+            notifWhen in (nowCapturedAt - 12L * 3600_000L)..nowCapturedAt
+        val postedAt = if (useChronometerWhen) notifWhen else rawPostedAt
+        val capturedAt = when {
+            useChronometerWhen -> notifWhen
+            fromInitialSync && rawPostedAt in 1L until nowCapturedAt -> rawPostedAt
+            else -> nowCapturedAt
+        }
         val dedupWindowMs = NotistarPrefs.getDedupWindowMs(ctx)
+        val actionUri = extractActionUri(title, text, bigText, subText)
+        val endedPhrase = isCall && !isOngoing && isCallEndedPhrase(title, text, bigText)
 
         submitDbTask {
             try {
+                val dbHelper = NotificationDatabaseHelper.getInstance(ctx)
+                if (endedPhrase) {
+                    val closedCall = dbHelper.closeActiveCallNotification(
+                        notificationKey = notificationKey,
+                        packageName = pkg,
+                        title = title,
+                        endedAtMs = nowCapturedAt,
+                    )
+                    if (closedCall != null) {
+                        NotistarEventBus.emitNotificationUpdated(closedCall)
+                        return@submitDbTask
+                    }
+                }
+
                 val appName = resolveAppName(pkg)
-                val hashInput = "$pkg|${title.orEmpty()}|${text.orEmpty()}|${bigText.orEmpty()}"
+                val hashInput = "$pkg|${title.orEmpty()}|${text.orEmpty()}|${bigText.orEmpty()}|${extractedMedia?.sha256.orEmpty()}"
                 val contentHash = sha256(hashInput)
 
-                val inserted = NotificationDatabaseHelper.getInstance(ctx).insertNotificationIfNotDuplicate(
+                if (isCall && isOngoing && !notificationKey.isNullOrEmpty()) {
+                    val (updatedCall, handled) = dbHelper.upsertOngoingCallNotification(
+                        notificationKey = notificationKey,
+                        packageName = pkg,
+                        appName = appName,
+                        title = title,
+                        text = text,
+                        bigText = bigText,
+                        subText = subText,
+                        summaryText = summaryText,
+                        conversationTitle = conversationTitle,
+                        channelId = channelId,
+                        postedAt = postedAt,
+                        capturedAt = capturedAt,
+                        contentHash = contentHash,
+                        isChronometerActive = showChronometer,
+                    )
+                    if (handled) {
+                        if (updatedCall != null) {
+                            NotistarEventBus.emitNotificationUpdated(updatedCall)
+                        }
+                        return@submitDbTask
+                    }
+                }
+
+                val inserted = dbHelper.insertNotificationIfNotDuplicate(
                     notificationKey = notificationKey,
                     packageName = pkg,
                     appName = appName,
@@ -186,7 +282,7 @@ class NotistarListenerService : NotificationListenerService() {
                     subText = subText,
                     summaryText = summaryText,
                     conversationTitle = conversationTitle,
-                    category = category,
+                    category = effectiveCategory,
                     channelId = channelId,
                     postedAt = postedAt,
                     capturedAt = capturedAt,
@@ -194,6 +290,13 @@ class NotistarListenerService : NotificationListenerService() {
                     isGroupSummary = isGroupSummary,
                     contentHash = contentHash,
                     dedupWindowMs = dedupWindowMs,
+                    imagePathProvider = if (extractedMedia != null) {
+                        { NotificationImageHelper.persistImageBytes(ctx, extractedMedia) }
+                    } else {
+                        null
+                    },
+                    isInitialSync = fromInitialSync,
+                    actionUri = actionUri,
                 )
 
                 if (inserted != null) {
@@ -330,6 +433,117 @@ class NotistarListenerService : NotificationListenerService() {
         return null
     }
 
+    private fun isCallLikeNotification(
+        pkg: String,
+        notification: Notification,
+        extras: Bundle,
+        title: String?,
+        text: String?,
+        bigText: String?,
+        showChronometer: Boolean,
+    ): Boolean {
+        if (notification.category == Notification.CATEGORY_CALL) return true
+        val template = extras.getString("android.template").orEmpty()
+        if (template.contains("CallStyle", ignoreCase = true)) return true
+        if (extras.containsKey("android.callPerson")) return true
+        val isOngoing = (notification.flags and Notification.FLAG_ONGOING_EVENT) != 0
+        if (isOngoing && showChronometer && VOIP_CALL_PACKAGES.contains(pkg) &&
+            !template.contains("MediaStyle", ignoreCase = true)
+        ) {
+            return true
+        }
+        val combined = listOfNotNull(title, text, bigText).joinToString(" ").lowercase()
+        return combined.contains("ongoing call") ||
+            combined.contains("whatsapp call") ||
+            combined.contains("telegram call") ||
+            combined.contains("instagram call") ||
+            combined.contains("messenger call") ||
+            combined.contains("voice call") ||
+            combined.contains("video call") ||
+            combined.contains("audio call") ||
+            combined.contains("group call") ||
+            combined.contains("in a call") ||
+            combined.contains("in call") ||
+            combined.contains("voice connected") ||
+            combined.contains("ongoing meeting") ||
+            combined.contains("tap to return to call") ||
+            combined.contains("tap to return") && combined.contains("call") ||
+            combined.contains("incoming call") ||
+            combined.contains("missed call") ||
+            combined.contains("missed group") ||
+            combined.contains("outgoing call") ||
+            combined.contains("call ended") ||
+            combined.contains("voice chat") ||
+            combined.contains("video chat")
+    }
+
+    private fun isRingingOrWaitingPhrase(title: String?, text: String?, bigText: String?): Boolean {
+        val combined = listOfNotNull(title, text, bigText).joinToString(" ").lowercase()
+        val isActive = combined.contains("ongoing") ||
+            combined.contains("in call") ||
+            combined.contains("active call") ||
+            combined.contains("connected") ||
+            combined.contains("on call") ||
+            combined.contains("tap to return") ||
+            combined.contains("in progress")
+        if (isActive) return false
+        return combined.contains("incoming") ||
+            combined.contains("ringing") ||
+            combined.contains("dialing") ||
+            combined.contains("calling") ||
+            combined.contains("connecting") ||
+            combined.contains("reconnecting") ||
+            combined.contains("waiting")
+    }
+
+    private fun isCallEndedPhrase(title: String?, text: String?, bigText: String?): Boolean {
+        val combined = listOfNotNull(title, text, bigText).joinToString(" ").lowercase()
+        return combined.contains("call ended") ||
+            combined.contains("ended call") ||
+            combined.contains("voice call ended") ||
+            combined.contains("video call ended") ||
+            combined.contains("audio call ended") ||
+            combined.contains("voice chat ended") ||
+            combined.contains("video chat ended") ||
+            combined.contains("call disconnected")
+    }
+
+    private val VOIP_CALL_PACKAGES = setOf(
+        "com.whatsapp",
+        "com.whatsapp.w4b",
+        "org.telegram.messenger",
+        "org.telegram.messenger.web",
+        "org.thunderdog.challegram",
+        "com.snapchat.android",
+        "com.instagram.android",
+        "com.facebook.orca",
+        "com.discord",
+        "org.thoughtcrime.securesms",
+        "com.viber.voip",
+        "com.google.android.apps.tachyon",
+        "com.google.android.apps.meetings",
+        "us.zoom.videomeetings",
+        "com.microsoft.teams",
+        "com.skype.raider",
+        "com.Slack",
+        "jp.naver.line.android",
+    )
+
+    private fun extractActionUri(vararg fields: String?): String? {
+        val urlRegex = Regex("""https?://[^\s<>"')\]]+""", RegexOption.IGNORE_CASE)
+        for (raw in fields) {
+            val s = raw?.trim() ?: continue
+            val match = urlRegex.find(s) ?: continue
+            val candidate = match.value.trimEnd('.', ',', ';', ':')
+            if (candidate.startsWith("http://", ignoreCase = true) ||
+                candidate.startsWith("https://", ignoreCase = true)
+            ) {
+                return candidate
+            }
+        }
+        return null
+    }
+
     private fun sha256(input: String): String {
         val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
         return digest.joinToString("") { "%02x".format(it) }
@@ -341,6 +555,40 @@ class NotistarListenerService : NotificationListenerService() {
 
         @Volatile
         private var activeInstance: NotistarListenerService? = null
+
+        private val contentIntentCache: MutableMap<String, PendingIntent> =
+            Collections.synchronizedMap(
+                object : LinkedHashMap<String, PendingIntent>(256, 0.75f, true) {
+                    override fun removeEldestEntry(
+                        eldest: MutableMap.MutableEntry<String, PendingIntent>?
+                    ): Boolean = size > 500
+                }
+            )
+
+        fun cacheContentIntent(key: String, intent: PendingIntent) {
+            contentIntentCache[key] = intent
+        }
+
+        fun evictContentIntent(key: String) {
+            contentIntentCache.remove(key)
+        }
+
+        fun getContentIntent(key: String): PendingIntent? {
+            if (key.isBlank()) return null
+            val live = try {
+                activeInstance?.activeNotifications
+                    ?.firstOrNull { it.key == key }
+                    ?.notification
+                    ?.contentIntent
+            } catch (_: Exception) {
+                null
+            }
+            if (live != null) {
+                contentIntentCache[key] = live
+                return live
+            }
+            return contentIntentCache[key]
+        }
 
         fun onCallLogPermissionGranted() {
             val instance = activeInstance ?: return

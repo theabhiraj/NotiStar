@@ -93,6 +93,7 @@ class _AppLimitsScreenState extends State<AppLimitsScreen>
             longestSessionMs: math.max(a.longestSessionMs, prev.longestSessionMs),
             notificationCount: math.max(a.notificationCount, prev.notificationCount),
             goalMinutes: a.goalMinutes > 0 ? a.goalMinutes : prev.goalMinutes,
+            strictLimitMode: a.strictLimitMode || prev.strictLimitMode,
           );
         }
       }
@@ -563,70 +564,109 @@ class _AppLimitsScreenState extends State<AppLimitsScreen>
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Row(
-                    children: [
-                      Icon(
-                        _report.appBlockerEnabled
-                            ? Icons.verified_user_rounded
-                            : Icons.shield_outlined,
-                        size: 16,
-                        color: _report.appBlockerEnabled
-                            ? ns.greenInk
-                            : ns.amberInk,
-                      ),
-                      const SizedBox(width: 7),
-                      Text(
-                        'APP GUARD ENFORCEMENT',
-                        style: TextStyle(
-                          fontSize: 11,
-                          fontWeight: FontWeight.w700,
-                          letterSpacing: 0.8,
-                          color: ns.inkSecondary,
-                        ),
-                      ),
-                      const Spacer(),
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 9,
-                          vertical: 4,
-                        ),
-                        decoration: BoxDecoration(
-                          color: _report.appBlockerEnabled
-                              ? ns.greenBg
-                              : ns.amberBg,
-                          borderRadius: BorderRadius.circular(999),
-                          border: Border.all(
-                            color: _report.appBlockerEnabled
-                                ? ns.greenBorder
-                                : ns.amberBorder,
+                  Builder(
+                    builder: (_) {
+                      final guardFullyReady =
+                          _report.appBlockerEnabled && _report.usageAccessGranted;
+                      final badgeText = guardFullyReady
+                          ? 'Active'
+                          : (!_report.usageAccessGranted &&
+                                  _report.appBlockerEnabled
+                              ? 'Usage access needed'
+                              : 'Setup needed');
+                      return Row(
+                        children: [
+                          Icon(
+                            guardFullyReady
+                                ? Icons.verified_user_rounded
+                                : Icons.shield_outlined,
+                            size: 16,
+                            color: guardFullyReady ? ns.greenInk : ns.amberInk,
                           ),
-                        ),
-                        child: Text(
-                          _report.appBlockerEnabled ? 'Active' : 'Setup needed',
-                          style: TextStyle(
-                            fontSize: 11,
-                            fontWeight: FontWeight.w700,
-                            color: _report.appBlockerEnabled
-                                ? ns.greenInk
-                                : ns.amberInk,
+                          const SizedBox(width: 7),
+                          Text(
+                            'APP GUARD ENFORCEMENT',
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w700,
+                              letterSpacing: 0.8,
+                              color: ns.inkSecondary,
+                            ),
                           ),
-                        ),
-                      ),
-                    ],
+                          const Spacer(),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 9,
+                              vertical: 4,
+                            ),
+                            decoration: BoxDecoration(
+                              color: guardFullyReady ? ns.greenBg : ns.amberBg,
+                              borderRadius: BorderRadius.circular(999),
+                              border: Border.all(
+                                color: guardFullyReady
+                                    ? ns.greenBorder
+                                    : ns.amberBorder,
+                              ),
+                            ),
+                            child: Text(
+                              badgeText,
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w700,
+                                color: guardFullyReady
+                                    ? ns.greenInk
+                                    : ns.amberInk,
+                              ),
+                            ),
+                          ),
+                        ],
+                      );
+                    },
                   ),
                   const SizedBox(height: 8),
                   Text(
-                    _report.appBlockerEnabled
-                        ? 'Automatically pauses limited apps when they exceed their daily budget.'
-                        : 'Enable NotiStar Accessibility Service so app limits block apps automatically when reached.',
+                    !_report.appBlockerEnabled
+                        ? 'Enable NotiStar Accessibility Service so app limits block apps automatically when reached.'
+                        : (!_report.usageAccessGranted
+                            ? 'Grant Usage Data Access so App Guard can track foreground time and enforce your app limits.'
+                            : 'Automatically pauses limited apps when they exceed their daily budget.'),
                     style: TextStyle(
                       fontSize: 12.5,
                       color: ns.inkSecondary,
                       height: 1.4,
                     ),
                   ),
-                  if (!_report.appBlockerEnabled) ...[
+                  if (!_report.usageAccessGranted) ...[
                     const SizedBox(height: 12),
+                    Container(
+                      height: 42,
+                      decoration: BoxDecoration(
+                        color: ns.surfaceInput,
+                        borderRadius: BorderRadius.circular(999),
+                        border: Border.all(color: ns.borderHighlight),
+                      ),
+                      child: Material(
+                        color: Colors.transparent,
+                        borderRadius: BorderRadius.circular(999),
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(999),
+                          onTap: () => widget.api.openUsageAccessSettings(),
+                          child: Center(
+                            child: Text(
+                              'Grant Usage Data Access',
+                              style: TextStyle(
+                                color: ns.accentPrimary,
+                                fontWeight: FontWeight.w700,
+                                fontSize: 13.5,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                  if (!_report.appBlockerEnabled) ...[
+                    const SizedBox(height: 10),
                     Container(
                       height: 44,
                       decoration: BoxDecoration(
@@ -652,7 +692,8 @@ class _AppLimitsScreenState extends State<AppLimitsScreen>
                         ),
                       ),
                     ),
-                  ] else ...[
+                  ],
+                  if (_report.appBlockerEnabled) ...[
                     const SizedBox(height: 8),
                     Divider(height: 1, color: ns.borderHairline),
                     SwitchListTile(

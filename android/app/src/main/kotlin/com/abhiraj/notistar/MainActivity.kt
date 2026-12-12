@@ -2,6 +2,8 @@ package com.abhiraj.notistar
 
 import android.Manifest
 import android.app.Activity
+import android.app.ActivityOptions
+import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -11,10 +13,12 @@ import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
+import android.widget.Toast
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
@@ -37,8 +41,39 @@ class MainActivity : FlutterActivity() {
     private var pendingExportResult: MethodChannel.Result? = null
     private var pendingExportFile: File? = null
     private var pendingImportResult: MethodChannel.Result? = null
+    private var pendingSaveImageResult: MethodChannel.Result? = null
+    private var pendingSaveImagePath: String? = null
     @Volatile
     private var lastPermissionSnapshot: String? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        if (savedInstanceState != null) {
+            val savedPath = savedInstanceState.getString(STATE_PENDING_EXPORT_PATH)
+            if (!savedPath.isNullOrBlank()) {
+                val f = File(savedPath)
+                if (f.exists()) {
+                    pendingExportFile = f
+                    exportCountCache = savedInstanceState.getInt(STATE_EXPORT_COUNT, 0)
+                }
+            }
+        } else {
+            val orphan = File(cacheDir, EXPORT_TEMP_FILE_NAME)
+            if (orphan.exists()) {
+                orphan.delete()
+            }
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        pendingExportFile?.let { f ->
+            if (f.exists()) {
+                outState.putString(STATE_PENDING_EXPORT_PATH, f.absolutePath)
+                outState.putInt(STATE_EXPORT_COUNT, exportCountCache)
+            }
+        }
+    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -94,9 +129,11 @@ class MainActivity : FlutterActivity() {
 
     private fun refreshSystemBindings() {
         NotistarListenerService.requestRebindIfNeeded(this)
-        if (NotistarPrefs.isKeepAliveEnabled(this)) {
-            NotistarKeepAliveService.startIfPermitted(this)
-        }
+        // Keep-alive foreground notification commented out for now; stop any lingering instance:
+        // if (NotistarPrefs.isKeepAliveEnabled(this)) {
+        //     NotistarKeepAliveService.startIfPermitted(this)
+        // }
+        NotistarKeepAliveService.stop(this)
         if (CallLogSyncHelper.isCallLogPermissionGranted(this)) {
             NotistarListenerService.onCallLogPermissionGranted()
             safeExecute {
@@ -121,9 +158,27 @@ class MainActivity : FlutterActivity() {
                 CallLogSyncHelper.syncRecentCalls(this, limit = 100)
             }
         }
-        if (NotistarPrefs.isKeepAliveEnabled(this)) {
-            NotistarKeepAliveService.startIfPermitted(this)
+        if (requestCode == REQUEST_CODE_WRITE_STORAGE) {
+            val pendingRes = pendingSaveImageResult
+            val pendingPath = pendingSaveImagePath
+            pendingSaveImageResult = null
+            pendingSaveImagePath = null
+            if (pendingRes != null && !pendingPath.isNullOrBlank()) {
+                val granted = grantResults.isNotEmpty() &&
+                    grantResults[0] == PackageManager.PERMISSION_GRANTED
+                if (!granted) {
+                    pendingRes.error("PERMISSION_DENIED", "Storage permission required on Android 9", null)
+                } else {
+                    runAsync(pendingRes) {
+                        NotificationImageHelper.saveImageToPublicPictures(this, pendingPath)
+                    }
+                }
+            }
         }
+        // Keep-alive foreground notification commented out for now; uncomment to re-enable:
+        // if (NotistarPrefs.isKeepAliveEnabled(this)) {
+        //     NotistarKeepAliveService.startIfPermitted(this)
+        // }
         emitPermissionsIfChanged()
         mainHandler.postDelayed({ emitPermissionsIfChanged() }, 400L)
     }
@@ -134,72 +189,111 @@ class MainActivity : FlutterActivity() {
         super.onDestroy()
     }
 
-    @Deprecated("Deprecated in Java")
+    @Suppress("DEPRECATION")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == REQUEST_CODE_EXPORT_JSON) {
             val result = pendingExportResult
-            val tempFile = pendingExportFile
+            val tempFile = pendingExportFile ?: File(cacheDir, EXPORT_TEMP_FILE_NAME).takeIf { it.exists() }
             pendingExportResult = null
             pendingExportFile = null
 
-            if (result == null) {
-                tempFile?.delete()
-                return
-            }
             if (resultCode != Activity.RESULT_OK || data?.data == null || tempFile == null) {
                 tempFile?.delete()
-                result.success(mapOf("exported" to false, "cancelled" to true, "count" to 0))
+                result?.success(mapOf("exported" to false, "cancelled" to true, "count" to 0))
                 return
             }
 
             val destUri = data.data!!
-            ioExecutor.execute {
+            val count = exportCountCache
+            safeExecute(
+                onRejected = {
+                    tempFile.delete()
+                    result?.error("ACTIVITY_DESTROYED", "Activity is closing", null)
+                }
+            ) {
                 try {
                     contentResolver.openOutputStream(destUri)?.use { out ->
                         tempFile.inputStream().use { input ->
                             input.copyTo(out)
                         }
                     } ?: throw IllegalStateException("Unable to open destination file")
-                    val count = exportCountCache
                     tempFile.delete()
                     mainHandler.post {
-                        result.success(mapOf("exported" to true, "cancelled" to false, "count" to count))
+                        if (result != null) {
+                            result.success(mapOf("exported" to true, "cancelled" to false, "count" to count))
+                        } else {
+                            NotistarEventBus.emitBackupResult("export", count, 0)
+                            Toast.makeText(
+                                this@MainActivity,
+                                "Exported $count notifications to JSON",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
                     }
                 } catch (e: Exception) {
                     tempFile.delete()
                     mainHandler.post {
-                        result.error("EXPORT_FAILED", e.message, null)
+                        if (result != null) {
+                            result.error("EXPORT_FAILED", e.message, null)
+                        } else {
+                            Toast.makeText(
+                                this@MainActivity,
+                                "Export failed: ${e.message}",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
                     }
                 }
             }
         } else if (requestCode == REQUEST_CODE_IMPORT_JSON) {
             val result = pendingImportResult
             pendingImportResult = null
-            if (result == null) return
 
             if (resultCode != Activity.RESULT_OK || data?.data == null) {
-                result.success(mapOf("imported" to 0, "skipped" to 0, "cancelled" to true))
+                result?.success(mapOf("imported" to 0, "skipped" to 0, "cancelled" to true))
                 return
             }
             val srcUri = data.data!!
-            ioExecutor.execute {
+            safeExecute(
+                onRejected = {
+                    result?.error("ACTIVITY_DESTROYED", "Activity is closing", null)
+                }
+            ) {
                 try {
                     val counts = contentResolver.openInputStream(srcUri)?.use { input ->
                         NotificationDatabaseHelper.getInstance(this).importFromJsonStream(input)
                     } ?: throw IllegalStateException("Unable to read selected file")
+                    NotistarEventBus.emitBulkRefresh()
                     mainHandler.post {
-                        result.success(
-                            mapOf(
-                                "imported" to counts.first,
-                                "skipped" to counts.second,
-                                "cancelled" to false,
+                        if (result != null) {
+                            result.success(
+                                mapOf(
+                                    "imported" to counts.first,
+                                    "skipped" to counts.second,
+                                    "cancelled" to false,
+                                )
                             )
-                        )
+                        } else {
+                            NotistarEventBus.emitBackupResult("import", counts.first, counts.second)
+                            Toast.makeText(
+                                this@MainActivity,
+                                "Restored ${counts.first} notifications (${counts.second} skipped)",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
                     }
                 } catch (e: Exception) {
                     mainHandler.post {
-                        result.error("IMPORT_FAILED", e.message, null)
+                        if (result != null) {
+                            result.error("IMPORT_FAILED", e.message, null)
+                        } else {
+                            Toast.makeText(
+                                this@MainActivity,
+                                "Restore failed: ${e.message}",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
                     }
                 }
             }
@@ -290,11 +384,13 @@ class MainActivity : FlutterActivity() {
             }
             "ensureListenerBound" -> {
                 NotistarListenerService.requestRebindIfNeeded(this)
-                if (NotistarPrefs.isKeepAliveEnabled(this)) {
-                    NotistarKeepAliveService.startIfPermitted(this)
-                } else {
-                    NotistarKeepAliveService.stop(this)
-                }
+                // Keep-alive foreground notification commented out for now; uncomment to re-enable:
+                // if (NotistarPrefs.isKeepAliveEnabled(this)) {
+                //     NotistarKeepAliveService.startIfPermitted(this)
+                // } else {
+                //     NotistarKeepAliveService.stop(this)
+                // }
+                NotistarKeepAliveService.stop(this)
                 lastPermissionSnapshot = currentPermissionSnapshot()
                 result.success(buildStatusMap())
             }
@@ -429,6 +525,80 @@ class MainActivity : FlutterActivity() {
                     NotificationDatabaseHelper.getInstance(this).clearAll(keepStarred)
                 }
             }
+            "getStorageBreakdown" -> {
+                runAsync(result) {
+                    NotificationDatabaseHelper.getInstance(this).getStorageBreakdown()
+                }
+            }
+            "previewDeleteByFilter" -> {
+                val pkgList = call.argument<List<*>>("packageNames")?.mapNotNull { it?.toString() }
+                val fromMs = call.argument<Number>("fromMs")?.toLong()
+                val toMs = call.argument<Number>("toMs")?.toLong()
+                val olderThanDays = call.argument<Number>("olderThanDays")?.toInt()
+                val includeStarred = call.argument<Boolean>("includeStarred") ?: false
+                runAsync(result) {
+                    NotificationDatabaseHelper.getInstance(this).previewStorageDeletion(
+                        packageNames = pkgList,
+                        fromMs = fromMs,
+                        toMs = toMs,
+                        olderThanDays = olderThanDays,
+                        includeStarred = includeStarred,
+                    )
+                }
+            }
+            "deleteByFilter" -> {
+                val pkgList = call.argument<List<*>>("packageNames")?.mapNotNull { it?.toString() }
+                val fromMs = call.argument<Number>("fromMs")?.toLong()
+                val toMs = call.argument<Number>("toMs")?.toLong()
+                val olderThanDays = call.argument<Number>("olderThanDays")?.toInt()
+                val includeStarred = call.argument<Boolean>("includeStarred") ?: false
+                runAsync(result) {
+                    val count = NotificationDatabaseHelper.getInstance(this).deleteNotificationsByFilter(
+                        packageNames = pkgList,
+                        fromMs = fromMs,
+                        toMs = toMs,
+                        olderThanDays = olderThanDays,
+                        includeStarred = includeStarred,
+                    )
+                    NotistarEventBus.emitBulkRefresh()
+                    count
+                }
+            }
+            "clearSavedImages" -> {
+                runAsync(result) {
+                    val res = NotificationDatabaseHelper.getInstance(this).clearSavedImages()
+                    NotistarEventBus.emitBulkRefresh()
+                    res
+                }
+            }
+            "saveNotificationImage" -> {
+                val path = call.argument<String>("imagePath")
+                if (path.isNullOrBlank()) {
+                    result.success(null)
+                    return
+                }
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
+                    checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) !=
+                        PackageManager.PERMISSION_GRANTED
+                ) {
+                    pendingSaveImageResult = result
+                    pendingSaveImagePath = path
+                    requestPermissions(
+                        arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE),
+                        REQUEST_CODE_WRITE_STORAGE
+                    )
+                    return
+                }
+                runAsync(result) {
+                    NotificationImageHelper.saveImageToPublicPictures(this, path)
+                }
+            }
+            "openNotificationTarget" -> {
+                val notificationKey = call.argument<String>("notificationKey")
+                val packageName = call.argument<String>("packageName")
+                val actionUri = call.argument<String>("actionUri")
+                result.success(launchNotificationTarget(notificationKey, packageName, actionUri))
+            }
             "getSettings" -> {
                 result.success(NotistarPrefs.toMap(this))
             }
@@ -438,11 +608,13 @@ class MainActivity : FlutterActivity() {
                 }
                 call.argument<Boolean>("keepAliveEnabled")?.let { enabled ->
                     NotistarPrefs.setKeepAliveEnabled(this, enabled)
-                    if (enabled) {
-                        NotistarKeepAliveService.startIfPermitted(this)
-                    } else {
-                        NotistarKeepAliveService.stop(this)
-                    }
+                    // Keep-alive foreground notification commented out for now; uncomment to re-enable:
+                    // if (enabled) {
+                    //     NotistarKeepAliveService.startIfPermitted(this)
+                    // } else {
+                    //     NotistarKeepAliveService.stop(this)
+                    // }
+                    NotistarKeepAliveService.stop(this)
                 }
                 call.argument<Number>("dedupWindowMs")?.let {
                     NotistarPrefs.setDedupWindowMs(this, it.toLong())
@@ -513,7 +685,12 @@ class MainActivity : FlutterActivity() {
             }
             "setStrictLimitMode" -> {
                 val strict = call.argument<Boolean>("strict") ?: false
-                NotistarPrefs.setStrictLimitMode(this, strict)
+                val pkg = call.argument<String>("packageName")
+                if (pkg.isNullOrBlank()) {
+                    NotistarPrefs.setStrictLimitMode(this, strict)
+                } else {
+                    NotistarPrefs.setAppStrictLimitMode(this, pkg, strict)
+                }
                 result.success(true)
             }
             "getInstalledApps" -> {
@@ -534,7 +711,7 @@ class MainActivity : FlutterActivity() {
                     }
                 ) {
                     try {
-                        val tempFile = File(cacheDir, "notistar-export-temp.json")
+                        val tempFile = File(cacheDir, EXPORT_TEMP_FILE_NAME)
                         val count = NotificationDatabaseHelper.getInstance(this).exportToJsonFile(tempFile)
                         exportCountCache = count
                         pendingExportFile = tempFile
@@ -690,9 +867,67 @@ class MainActivity : FlutterActivity() {
     companion object {
         private const val METHOD_CHANNEL = "com.abhiraj.notistar/methods"
         private const val EVENT_CHANNEL = "com.abhiraj.notistar/events"
+        private const val STATE_PENDING_EXPORT_PATH = "state_pending_export_path"
+        private const val STATE_EXPORT_COUNT = "state_export_count"
+        private const val EXPORT_TEMP_FILE_NAME = "notistar-export-temp.json"
         private const val REQUEST_CODE_POST_NOTIFICATIONS = 1001
         private const val REQUEST_CODE_EXPORT_JSON = 1002
         private const val REQUEST_CODE_IMPORT_JSON = 1003
         private const val REQUEST_CODE_CALL_LOG = 1004
+        private const val REQUEST_CODE_WRITE_STORAGE = 1005
+    }
+
+    private fun launchNotificationTarget(
+        notificationKey: String?,
+        packageName: String?,
+        actionUri: String?,
+    ): String {
+        if (!notificationKey.isNullOrBlank()) {
+            val pi = NotistarListenerService.getContentIntent(notificationKey)
+            if (pi != null) {
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                        val opts = ActivityOptions.makeBasic()
+                            .setPendingIntentBackgroundActivityStartMode(
+                                ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
+                            )
+                            .toBundle()
+                        pi.send(this, 0, null, null, null, null, opts)
+                    } else {
+                        pi.send()
+                    }
+                    return "launched_intent"
+                } catch (_: PendingIntent.CanceledException) {
+                    NotistarListenerService.evictContentIntent(notificationKey)
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        if (!actionUri.isNullOrBlank()) {
+            try {
+                val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse(actionUri)).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(viewIntent)
+                return "launched_uri"
+            } catch (_: Exception) {
+            }
+        }
+
+        if (!packageName.isNullOrBlank()) {
+            try {
+                val launch = packageManager.getLaunchIntentForPackage(packageName)?.apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                if (launch != null) {
+                    startActivity(launch)
+                    return "launched_app"
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        return "unavailable"
     }
 }

@@ -47,6 +47,17 @@ object NotistarEventBus {
         emit(mapOf("type" to "screen_time_refresh"))
     }
 
+    fun emitBackupResult(action: String, primaryCount: Int, secondaryCount: Int) {
+        emit(
+            mapOf(
+                "type" to "backup_result",
+                "action" to action,
+                "primaryCount" to primaryCount,
+                "secondaryCount" to secondaryCount,
+            )
+        )
+    }
+
     private fun emit(payload: Map<String, Any?>) {
         val sink = eventSink ?: return
         mainHandler.post {

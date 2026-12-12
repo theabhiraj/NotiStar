@@ -13,6 +13,7 @@ object NotistarPrefs {
     private const val KEY_DAILY_SCREEN_GOAL_MIN = "daily_screen_goal_min"
     private const val KEY_APP_SCREEN_GOALS = "app_screen_goals"
     private const val KEY_STRICT_LIMIT_MODE = "strict_limit_mode"
+    private const val KEY_STRICT_LIMIT_PACKAGES = "strict_limit_packages"
     private const val KEY_APP_TEMP_SNOOZES = "app_temp_snoozes"
     private const val KEY_LAST_SCREEN_SYNC_AT = "last_screen_sync_at"
     private const val KEY_DEFAULT_FEED_FILTER = "default_feed_filter"
@@ -33,7 +34,8 @@ object NotistarPrefs {
     }
 
     fun isKeepAliveEnabled(context: Context): Boolean =
-        prefs(context).getBoolean(KEY_KEEP_ALIVE_ENABLED, true)
+        // Temporarily disabled by default; uncomment/set default to true to restore keep-alive notification.
+        prefs(context).getBoolean(KEY_KEEP_ALIVE_ENABLED, false)
 
     fun setKeepAliveEnabled(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_KEEP_ALIVE_ENABLED, enabled).apply()
@@ -103,6 +105,24 @@ object NotistarPrefs {
     fun setStrictLimitMode(context: Context, strict: Boolean) {
         prefs(context).edit().putBoolean(KEY_STRICT_LIMIT_MODE, strict).apply()
     }
+
+    fun getStrictLimitPackages(context: Context): Set<String> {
+        val raw = prefs(context).getStringSet(KEY_STRICT_LIMIT_PACKAGES, emptySet())
+        return if (raw.isNullOrEmpty()) emptySet() else HashSet(raw)
+    }
+
+    fun setAppStrictLimitMode(context: Context, packageName: String, strict: Boolean) {
+        val updated = getStrictLimitPackages(context).toMutableSet()
+        if (strict) {
+            updated.add(packageName)
+        } else {
+            updated.remove(packageName)
+        }
+        prefs(context).edit().putStringSet(KEY_STRICT_LIMIT_PACKAGES, updated).apply()
+    }
+
+    fun isStrictLimitModeForPackage(context: Context, packageName: String): Boolean =
+        isStrictLimitMode(context) || getStrictLimitPackages(context).contains(packageName)
 
     fun getLastScreenSyncAt(context: Context): Long =
         prefs(context).getLong(KEY_LAST_SCREEN_SYNC_AT, 0L)

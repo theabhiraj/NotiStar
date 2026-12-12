@@ -22,9 +22,10 @@ class BootAndRestartReceiver : BroadcastReceiver() {
             "android.intent.action.QUICKBOOT_POWERON",
             "com.htc.intent.action.QUICKBOOT_POWERON" -> {
                 NotistarListenerService.requestRebindIfNeeded(context)
-                if (NotistarPrefs.isKeepAliveEnabled(context)) {
-                    NotistarKeepAliveService.startIfPermitted(context)
-                }
+                // Keep-alive foreground notification commented out for now; uncomment to re-enable:
+                // if (NotistarPrefs.isKeepAliveEnabled(context)) {
+                //     NotistarKeepAliveService.startIfPermitted(context)
+                // }
             }
         }
     }

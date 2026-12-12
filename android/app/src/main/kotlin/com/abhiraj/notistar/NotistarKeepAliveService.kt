@@ -39,7 +39,6 @@ class NotistarKeepAliveService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        isRunning = true
         createNotificationChannel()
         registerScreenReceiver()
     }
@@ -175,6 +174,11 @@ class NotistarKeepAliveService : Service() {
         var isRunning: Boolean = false
 
         fun startIfPermitted(context: Context) {
+            // Temporarily disabled: persistent "NotiStar is archiving notifications" foreground
+            // notification is not needed while NotificationListenerService stays OS-bound.
+            // Uncomment the block below to re-enable keep-alive foreground service later.
+            return
+            /*
             if (isRunning) return
             if (!NotistarPrefs.isKeepAliveEnabled(context)) return
             if (!NotistarListenerService.isNotificationAccessGranted(context)) return
@@ -189,6 +193,7 @@ class NotistarKeepAliveService : Service() {
             } catch (_: Exception) {
                 // Background start restrictions on certain OS states still leave NotificationListenerService bound
             }
+            */
         }
 
         fun stop(context: Context) {

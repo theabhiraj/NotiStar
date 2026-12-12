@@ -54,6 +54,28 @@ abstract class NotistarApi {
   Future<int> deleteNotifications(List<int> ids);
   Future<int> deleteOlderThan(int days);
   Future<int> clearAll({bool keepStarred = true});
+  Future<StorageBreakdown> getStorageBreakdown();
+  Future<StorageDeletePreview> previewDeleteByFilter({
+    List<String>? packageNames,
+    int? fromMs,
+    int? toMs,
+    int? olderThanDays,
+    bool includeStarred = false,
+  });
+  Future<int> deleteByFilter({
+    List<String>? packageNames,
+    int? fromMs,
+    int? toMs,
+    int? olderThanDays,
+    bool includeStarred = false,
+  });
+  Future<int> clearSavedImages();
+  Future<String?> saveNotificationImage(String imagePath);
+  Future<String> openNotificationTarget({
+    String? notificationKey,
+    String? packageName,
+    String? actionUri,
+  });
   Future<CaptureSettings> getSettings();
   Future<CaptureSettings> updateSettings({
     bool? captureEnabled,
@@ -73,7 +95,7 @@ abstract class NotistarApi {
     int? dayStartMs,
   });
   Future<bool> setScreenTimeGoal({String? packageName, required int goalMinutes});
-  Future<bool> setStrictLimitMode(bool strict);
+  Future<bool> setStrictLimitMode(bool strict, {String? packageName});
   Future<List<ScreenTimeAppUsage>> getInstalledApps();
   Future<ExportResult> exportJson();
   Future<ImportResult> importJson();
@@ -301,6 +323,31 @@ class MethodChannelNotistarApi implements NotistarApi {
   }
 
   @override
+  Future<String?> saveNotificationImage(String imagePath) async {
+    return _methodChannel.invokeMethod<String>(
+      'saveNotificationImage',
+      {'imagePath': imagePath},
+    );
+  }
+
+  @override
+  Future<String> openNotificationTarget({
+    String? notificationKey,
+    String? packageName,
+    String? actionUri,
+  }) async {
+    final res = await _methodChannel.invokeMethod<String>(
+      'openNotificationTarget',
+      {
+        'notificationKey': notificationKey,
+        'packageName': packageName,
+        'actionUri': actionUri,
+      },
+    );
+    return res ?? 'unavailable';
+  }
+
+  @override
   Future<int> clearAll({bool keepStarred = true}) async {
     final res = await _methodChannel.invokeMethod<int>(
       'clearAll',
@@ -418,10 +465,13 @@ class MethodChannelNotistarApi implements NotistarApi {
   }
 
   @override
-  Future<bool> setStrictLimitMode(bool strict) async {
+  Future<bool> setStrictLimitMode(bool strict, {String? packageName}) async {
     final res = await _methodChannel.invokeMethod<bool>(
       'setStrictLimitMode',
-      {'strict': strict},
+      {
+        'strict': strict,
+        'packageName': ?packageName,
+      },
     );
     return res ?? false;
   }
@@ -435,6 +485,64 @@ class MethodChannelNotistarApi implements NotistarApi {
         .whereType<Map<dynamic, dynamic>>()
         .map(ScreenTimeAppUsage.fromMap)
         .toList();
+  }
+
+  @override
+  Future<StorageBreakdown> getStorageBreakdown() async {
+    final map = await _methodChannel
+        .invokeMethod<Map<dynamic, dynamic>>('getStorageBreakdown');
+    if (map == null) return StorageBreakdown.empty;
+    return StorageBreakdown.fromMap(map);
+  }
+
+  @override
+  Future<StorageDeletePreview> previewDeleteByFilter({
+    List<String>? packageNames,
+    int? fromMs,
+    int? toMs,
+    int? olderThanDays,
+    bool includeStarred = false,
+  }) async {
+    final map = await _methodChannel.invokeMethod<Map<dynamic, dynamic>>(
+      'previewDeleteByFilter',
+      {
+        'packageNames': ?packageNames,
+        'fromMs': ?fromMs,
+        'toMs': ?toMs,
+        'olderThanDays': ?olderThanDays,
+        'includeStarred': includeStarred,
+      },
+    );
+    if (map == null) return StorageDeletePreview.empty;
+    return StorageDeletePreview.fromMap(map);
+  }
+
+  @override
+  Future<int> deleteByFilter({
+    List<String>? packageNames,
+    int? fromMs,
+    int? toMs,
+    int? olderThanDays,
+    bool includeStarred = false,
+  }) async {
+    final res = await _methodChannel.invokeMethod<int>(
+      'deleteByFilter',
+      {
+        'packageNames': ?packageNames,
+        'fromMs': ?fromMs,
+        'toMs': ?toMs,
+        'olderThanDays': ?olderThanDays,
+        'includeStarred': includeStarred,
+      },
+    );
+    return res ?? 0;
+  }
+
+  @override
+  Future<int> clearSavedImages() async {
+    final map = await _methodChannel
+        .invokeMethod<Map<dynamic, dynamic>>('clearSavedImages');
+    return (map?['removedFiles'] as num?)?.toInt() ?? 0;
   }
 
   @override

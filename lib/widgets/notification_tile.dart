@@ -1,3 +1,5 @@
+import 'dart:io' show File;
+
 import 'package:flutter/material.dart';
 
 import '../models/notification_models.dart';
@@ -194,41 +196,69 @@ class NotificationTile extends StatelessWidget {
                         ],
                       ),
                       const SizedBox(height: 3),
-                      buildHighlightedText(
-                        record.conversationTitle != null &&
-                                record.conversationTitle!.isNotEmpty &&
-                                record.conversationTitle != record.displayTitle
-                            ? '${record.conversationTitle} • ${record.displayTitle}'
-                            : record.displayTitle,
-                        highlightTerms,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.titleSmall?.copyWith(
-                          fontSize: 15,
-                          fontWeight: FontWeight.w700,
-                          letterSpacing: -0.1,
-                          color: ns.inkPrimary,
-                          height: 1.3,
-                        ),
-                        highlightBg: highlightBg,
-                        highlightFg: highlightFg,
-                      ),
-                      if (showBody) ...[
-                        const SizedBox(height: 3),
-                        buildHighlightedText(
-                          body,
-                          highlightTerms,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: theme.textTheme.bodyMedium?.copyWith(
-                            color: ns.inkSecondary,
-                            fontSize: 14,
-                            height: 1.42,
+                      Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                buildHighlightedText(
+                                  record.conversationTitle != null &&
+                                          record.conversationTitle!.isNotEmpty &&
+                                          record.conversationTitle !=
+                                              record.displayTitle
+                                      ? '${record.conversationTitle} • ${record.displayTitle}'
+                                      : record.displayTitle,
+                                  highlightTerms,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: theme.textTheme.titleSmall?.copyWith(
+                                    fontSize: 15,
+                                    fontWeight: FontWeight.w700,
+                                    letterSpacing: -0.1,
+                                    color: ns.inkPrimary,
+                                    height: 1.3,
+                                  ),
+                                  highlightBg: highlightBg,
+                                  highlightFg: highlightFg,
+                                ),
+                                if (showBody) ...[
+                                  const SizedBox(height: 3),
+                                  buildHighlightedText(
+                                    body,
+                                    highlightTerms,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: theme.textTheme.bodyMedium?.copyWith(
+                                      color: ns.inkSecondary,
+                                      fontSize: 14,
+                                      height: 1.42,
+                                    ),
+                                    highlightBg: highlightBg,
+                                    highlightFg: highlightFg,
+                                  ),
+                                ],
+                              ],
+                            ),
                           ),
-                          highlightBg: highlightBg,
-                          highlightFg: highlightFg,
-                        ),
-                      ],
+                          if (record.imagePath != null &&
+                              record.imagePath!.trim().isNotEmpty) ...[
+                            const SizedBox(width: 10),
+                            ClipRRect(
+                              borderRadius: BorderRadius.circular(10),
+                              child: Image.file(
+                                File(record.imagePath!.trim()),
+                                width: 44,
+                                height: 44,
+                                fit: BoxFit.contain,
+                                errorBuilder: (_, _, _) =>
+                                    const SizedBox.shrink(),
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
                       if (hasRecoveredDelete) ...[
                         const SizedBox(height: 8),
                         Container(
@@ -274,6 +304,7 @@ class NotificationTile extends StatelessWidget {
                       ],
                       if ((record.callDurationMs != null &&
                               record.removedAt != null) ||
+                          record.isLiveOngoingCall ||
                           channelPill != null) ...[
                         const SizedBox(height: 8),
                         Wrap(
@@ -302,7 +333,41 @@ class NotificationTile extends StatelessWidget {
                                     ),
                                     const SizedBox(width: 4),
                                     Text(
-                                      'Ended ${formatTimeHm(record.removedAt!)} • ${formatDurationMs(record.callDurationMs!)}',
+                                      record.callDurationMs! >= 1000
+                                          ? 'Ended ${formatTimeHm(record.removedAt!)} • ${formatDurationMs(record.callDurationMs!)}'
+                                          : 'Ended ${formatTimeHm(record.removedAt!)}',
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        color: ns.greenInk,
+                                        fontWeight: FontWeight.w700,
+                                        fontFeatures: _tabular,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              )
+                            else if (record.isLiveOngoingCall)
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 9,
+                                  vertical: 4,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: ns.greenBg,
+                                  borderRadius: BorderRadius.circular(999),
+                                  border: Border.all(color: ns.greenBorder),
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(
+                                      Icons.phone_in_talk_rounded,
+                                      size: 12,
+                                      color: ns.greenInk,
+                                    ),
+                                    const SizedBox(width: 4),
+                                    Text(
+                                      'In call • Started ${formatTimeHm(record.capturedAt)}',
                                       style: TextStyle(
                                         fontSize: 11,
                                         color: ns.greenInk,
@@ -373,7 +438,7 @@ class NotificationTile extends StatelessWidget {
         );
       }
       return _SmallTag(
-        label: 'Call',
+        label: record.isLiveOngoingCall ? 'In call' : 'Call',
         fg: ns.greenInk,
         bg: ns.greenBg,
         border: ns.greenBorder,

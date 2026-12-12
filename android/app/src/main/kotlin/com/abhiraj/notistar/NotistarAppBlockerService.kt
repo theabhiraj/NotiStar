@@ -9,28 +9,31 @@ import android.os.Looper
 import android.provider.Settings
 import android.text.TextUtils
 import android.view.accessibility.AccessibilityEvent
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 
 class NotistarAppBlockerService : AccessibilityService() {
 
-    private var lastBlockedPkg: String? = null
-    private var lastBlockedAt: Long = 0L
+    private val lastBlockedAtByPkg = ConcurrentHashMap<String, Long>()
+    @Volatile
     private var currentForegroundPkg: String? = null
+    @Volatile
+    private var serviceDestroyed = false
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val workerExecutor = Executors.newSingleThreadExecutor()
     private var monitorScheduled = false
 
     private val periodicCheckRunnable = object : Runnable {
         override fun run() {
             monitorScheduled = false
-            val pkg = currentForegroundPkg ?: return
-            val limitMinutes = NotistarPrefs.getAppScreenGoalMinutes(this@NotistarAppBlockerService)[pkg] ?: 0
-            if (limitMinutes <= 0) return
-            checkAndBlockIfOverLimit(pkg)
-            schedulePeriodicCheck()
+            if (serviceDestroyed) return
+            evaluateForegroundLimitsAsync(periodicTrigger = true)
         }
     }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        serviceDestroyed = false
         isServiceConnected = true
         NotistarEventBus.emitPermissionsRefresh()
     }
@@ -42,56 +45,93 @@ class NotistarAppBlockerService : AccessibilityService() {
         if (pkg == packageName || pkg == "android" || pkg == "com.android.systemui") return
 
         currentForegroundPkg = pkg
+        evaluateForegroundLimitsAsync(periodicTrigger = false)
+    }
+
+    private fun evaluateForegroundLimitsAsync(periodicTrigger: Boolean) {
+        if (serviceDestroyed) return
         val appGoals = NotistarPrefs.getAppScreenGoalMinutes(this)
-        val limitMinutes = appGoals[pkg] ?: 0
-        if (limitMinutes <= 0) {
-            cancelPeriodicCheck()
+        if (appGoals.isEmpty()) {
+            mainHandler.post { cancelPeriodicCheck() }
             return
         }
 
-        checkAndBlockIfOverLimit(pkg)
-        schedulePeriodicCheck()
-    }
-
-    private fun checkAndBlockIfOverLimit(pkg: String) {
-        val appGoals = NotistarPrefs.getAppScreenGoalMinutes(this)
-        val limitMinutes = appGoals[pkg] ?: 0
-        if (limitMinutes <= 0) return
-
-        val now = System.currentTimeMillis()
-        val snoozedUntil = NotistarPrefs.getAppTempSnoozeUntil(this, pkg)
-        if (snoozedUntil > now) return
-
-        val limitMs = limitMinutes.toLong() * 60_000L
-        val usedTodayMs = ScreenTimeHelper.getTodayPackageUsageMs(this, pkg)
-        if (usedTodayMs < limitMs) return
-
-        // Avoid rapid duplicate launches for the same window transition.
-        if (lastBlockedPkg == pkg && (now - lastBlockedAt) < 1200L) return
-        lastBlockedPkg = pkg
-        lastBlockedAt = now
-
-        val blockIntent = Intent(this, AppLimitBlockedActivity::class.java).apply {
-            addFlags(
-                Intent.FLAG_ACTIVITY_NEW_TASK or
-                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
-                    Intent.FLAG_ACTIVITY_NO_HISTORY or
-                    Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
-            )
-            putExtra(EXTRA_BLOCKED_PACKAGE, pkg)
-            putExtra(EXTRA_USED_MS, usedTodayMs)
-            putExtra(EXTRA_LIMIT_MINUTES, limitMinutes)
-        }
+        val snapshotPkg = currentForegroundPkg
         try {
-            startActivity(blockIntent)
+            workerExecutor.execute {
+                if (serviceDestroyed) return@execute
+                val usageByPkg = ScreenTimeHelper.getTodayUsageByPackageMap(this)
+                val candidates = LinkedHashSet<String>()
+                if (snapshotPkg != null && (appGoals[snapshotPkg] ?: 0) > 0) {
+                    candidates.add(snapshotPkg)
+                }
+                for (activePkg in ScreenTimeHelper.getActiveForegroundPackages()) {
+                    if ((appGoals[activePkg] ?: 0) > 0) {
+                        candidates.add(activePkg)
+                    }
+                }
+
+                if (candidates.isEmpty()) {
+                    mainHandler.post { cancelPeriodicCheck() }
+                    return@execute
+                }
+
+                val now = System.currentTimeMillis()
+                var pkgToBlock: String? = null
+                var blockedUsedMs = 0L
+                var blockedLimitMinutes = 0
+
+                for (pkg in candidates) {
+                    val limitMinutes = appGoals[pkg] ?: 0
+                    if (limitMinutes <= 0) continue
+                    val snoozedUntil = NotistarPrefs.getAppTempSnoozeUntil(this, pkg)
+                    if (snoozedUntil > now) continue
+
+                    val limitMs = limitMinutes.toLong() * 60_000L
+                    val usedTodayMs = usageByPkg[pkg] ?: 0L
+                    if (usedTodayMs < limitMs) continue
+
+                    val prevBlockedAt = lastBlockedAtByPkg[pkg] ?: 0L
+                    if ((now - prevBlockedAt) < 1200L) continue
+                    lastBlockedAtByPkg[pkg] = now
+                    pkgToBlock = pkg
+                    blockedUsedMs = usedTodayMs
+                    blockedLimitMinutes = limitMinutes
+                    break
+                }
+
+                mainHandler.post {
+                    if (serviceDestroyed) return@post
+                    if (pkgToBlock != null) {
+                        val blockIntent = Intent(this, AppLimitBlockedActivity::class.java).apply {
+                            addFlags(
+                                Intent.FLAG_ACTIVITY_NEW_TASK or
+                                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                                    Intent.FLAG_ACTIVITY_NO_HISTORY or
+                                    Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
+                            )
+                            putExtra(EXTRA_BLOCKED_PACKAGE, pkgToBlock)
+                            putExtra(EXTRA_USED_MS, blockedUsedMs)
+                            putExtra(EXTRA_LIMIT_MINUTES, blockedLimitMinutes)
+                        }
+                        try {
+                            startActivity(blockIntent)
+                        } catch (_: Exception) {
+                        }
+                    }
+                    if (!periodicTrigger || pkgToBlock == null) {
+                        schedulePeriodicCheck()
+                    }
+                }
+            }
         } catch (_: Exception) {
         }
     }
 
     private fun schedulePeriodicCheck() {
-        if (monitorScheduled) return
+        if (serviceDestroyed || monitorScheduled) return
         monitorScheduled = true
-        mainHandler.postDelayed(periodicCheckRunnable, 15_000L)
+        mainHandler.postDelayed(periodicCheckRunnable, 10_000L)
     }
 
     private fun cancelPeriodicCheck() {
@@ -105,8 +145,10 @@ class NotistarAppBlockerService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        serviceDestroyed = true
         cancelPeriodicCheck()
         mainHandler.removeCallbacksAndMessages(null)
+        workerExecutor.shutdownNow()
         isServiceConnected = false
         NotistarEventBus.emitPermissionsRefresh()
         super.onDestroy()

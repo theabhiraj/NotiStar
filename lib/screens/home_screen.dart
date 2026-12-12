@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:ui' show ImageFilter;
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 
 import '../models/notification_models.dart';
 import '../services/notistar_bridge.dart';
@@ -11,6 +10,7 @@ import '../utils/formatters.dart';
 import '../utils/search_matcher.dart';
 import '../widgets/app_icon_avatar.dart';
 import '../widgets/date_filter_sheet.dart';
+import '../widgets/notification_copy_sheet.dart';
 import '../widgets/notification_detail_sheet.dart';
 import '../widgets/notification_tile.dart';
 import '../widgets/onboarding_gate.dart';
@@ -234,10 +234,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     });
   }
 
-  void _handleLiveNotificationAdded(NotificationRecord record) {
-    if (!mounted) return;
-    if (_settings.ignoredPackages.contains(record.packageName)) return;
-
+  bool _matchesCurrentFilters(NotificationRecord record) {
+    if (_settings.ignoredPackages.contains(record.packageName)) return false;
     final matchesPackage = _filters.selectedPackages.isEmpty ||
         _filters.selectedPackages.contains(record.packageName);
     final matchesMode = switch (_filters.filterMode) {
@@ -253,30 +251,41 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         (toMs == null || record.capturedAt <= toMs);
     final matchesQuery = matchesNotificationRecord(record, _filters.query);
 
-    final isToday = isSameCalendarDay(
-      record.capturedAt,
-      DateTime.now().millisecondsSinceEpoch,
-    );
-
-    final matchesCurrentFilter = matchesPackage &&
+    return matchesPackage &&
         matchesMode &&
         matchesStarred &&
         matchesDate &&
         matchesQuery;
+  }
+
+  List<NotificationRecord> _insertAndSortRecord(
+    List<NotificationRecord> list,
+    NotificationRecord record,
+  ) {
+    return [record, ...list]..sort((a, b) {
+      final cmp = _filters.sortOrder == 'oldest'
+          ? a.capturedAt.compareTo(b.capturedAt)
+          : b.capturedAt.compareTo(a.capturedAt);
+      if (cmp != 0) return cmp;
+      return _filters.sortOrder == 'oldest'
+          ? a.id.compareTo(b.id)
+          : b.id.compareTo(a.id);
+    });
+  }
+
+  void _handleLiveNotificationAdded(NotificationRecord record) {
+    if (!mounted) return;
+    if (_settings.ignoredPackages.contains(record.packageName)) return;
+
+    final isToday = isSameCalendarDay(
+      record.capturedAt,
+      DateTime.now().millisecondsSinceEpoch,
+    );
+    final matchesCurrentFilter = _matchesCurrentFilters(record);
 
     setState(() {
       if (matchesCurrentFilter && !_notifications.any((e) => e.id == record.id)) {
-        final updated = [record, ..._notifications]
-          ..sort((a, b) {
-            final cmp = _filters.sortOrder == 'oldest'
-                ? a.capturedAt.compareTo(b.capturedAt)
-                : b.capturedAt.compareTo(a.capturedAt);
-            if (cmp != 0) return cmp;
-            return _filters.sortOrder == 'oldest'
-                ? a.id.compareTo(b.id)
-                : b.id.compareTo(a.id);
-          });
-        _notifications = updated;
+        _notifications = _insertAndSortRecord(_notifications, record);
         _matchingCount++;
       }
       _stats = ArchiveStats(
@@ -296,11 +305,28 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   void _handleLiveNotificationUpdated(NotificationRecord record) {
     if (!mounted) return;
+    final matchesCurrentFilter = _matchesCurrentFilters(record);
+    final existed = _notifications.any((n) => n.id == record.id);
     setState(() {
-      _notifications = _notifications
-          .map((n) => n.id == record.id ? record : n)
-          .toList();
+      if (matchesCurrentFilter) {
+        if (existed) {
+          _notifications = _notifications
+              .map((n) => n.id == record.id ? record : n)
+              .toList();
+        } else {
+          _notifications = _insertAndSortRecord(_notifications, record);
+          _matchingCount++;
+        }
+      } else if (existed) {
+        _notifications =
+            _notifications.where((n) => n.id != record.id).toList();
+        if (_matchingCount > 0) _matchingCount--;
+      }
     });
+    if (matchesCurrentFilter != existed || !_settings.ignoredPackages.contains(record.packageName)) {
+      _loadApps();
+      _refreshStats();
+    }
   }
 
   Future<void> _initialLoad() async {
@@ -564,14 +590,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _copyRecord(NotificationRecord record) async {
-    final text = [record.displayTitle, record.displayBody]
-        .where((s) => s.trim().isNotEmpty)
-        .join('\n');
-    await Clipboard.setData(ClipboardData(text: text));
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('Copied to clipboard')),
-    );
+    await showNotificationCopySheet(context, record);
   }
 
   List<AppSummary> get _filteredAppSummaries {
@@ -1168,8 +1187,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     final defaultKey = _defaultFeedFilter;
     const baseOrder = ['all', 'no_ongoing', 'apps', 'calls', 'today'];
     final orderedKeys = <String>[
-      defaultKey,
-      ...baseOrder.where((k) => k != defaultKey),
+      'all',
+      if (defaultKey != 'all') defaultKey,
+      ...baseOrder.where((k) => k != 'all' && k != defaultKey),
     ];
 
     Widget? defaultDot(String key, bool selected) {

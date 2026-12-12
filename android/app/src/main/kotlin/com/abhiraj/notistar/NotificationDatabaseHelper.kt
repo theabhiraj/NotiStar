@@ -49,7 +49,9 @@ class NotificationDatabaseHelper private constructor(context: Context) :
                 $COL_IS_STARRED INTEGER NOT NULL DEFAULT 0,
                 $COL_CONTENT_HASH TEXT NOT NULL,
                 $COL_IS_DELETED_NOTICE INTEGER NOT NULL DEFAULT 0,
-                $COL_DELETED_ORIGINAL_TEXT TEXT
+                $COL_DELETED_ORIGINAL_TEXT TEXT,
+                $COL_IMAGE_PATH TEXT,
+                $COL_ACTION_URI TEXT
             )
             """.trimIndent()
         )
@@ -127,6 +129,12 @@ class NotificationDatabaseHelper private constructor(context: Context) :
         if (oldVersion < 6) {
             createScreenTimeTables(db)
         }
+        if (oldVersion < 7) {
+            db.execSQL("ALTER TABLE $TABLE_NOTIFICATIONS ADD COLUMN $COL_IMAGE_PATH TEXT")
+        }
+        if (oldVersion < 8) {
+            db.execSQL("ALTER TABLE $TABLE_NOTIFICATIONS ADD COLUMN $COL_ACTION_URI TEXT")
+        }
     }
 
     @Synchronized
@@ -148,6 +156,9 @@ class NotificationDatabaseHelper private constructor(context: Context) :
         isGroupSummary: Boolean,
         contentHash: String,
         dedupWindowMs: Long,
+        imagePathProvider: (() -> String?)? = null,
+        isInitialSync: Boolean = false,
+        actionUri: String? = null,
     ): Map<String, Any?>? {
         val db = writableDatabase
 
@@ -170,7 +181,9 @@ class NotificationDatabaseHelper private constructor(context: Context) :
         if (!notificationKey.isNullOrEmpty()) {
             db.rawQuery(
                 """
-                SELECT $COL_CONTENT_HASH, $COL_REMOVED_AT, $COL_POSTED_AT FROM $TABLE_NOTIFICATIONS
+                SELECT $COL_ID, $COL_CONTENT_HASH, $COL_REMOVED_AT, $COL_POSTED_AT,
+                       $COL_TITLE, $COL_TEXT, $COL_BIG_TEXT, $COL_IMAGE_PATH, $COL_ACTION_URI
+                FROM $TABLE_NOTIFICATIONS
                 WHERE $COL_NOTIFICATION_KEY = ?
                 ORDER BY $COL_CAPTURED_AT DESC
                 LIMIT 1
@@ -178,17 +191,64 @@ class NotificationDatabaseHelper private constructor(context: Context) :
                 arrayOf(notificationKey)
             ).use { cursor ->
                 if (cursor.moveToFirst()) {
-                    val lastHash = cursor.getString(0)
-                    val removedAtNull = cursor.isNull(1)
-                    val lastPostedAt = cursor.getLong(2)
-                    if (lastHash == contentHash && removedAtNull && postedAt <= lastPostedAt + 1000L) {
+                    val existingId = cursor.getLong(0)
+                    val lastHash = cursor.getStringOrNull(1)
+                    val removedAtNull = cursor.isNull(2)
+                    val lastPostedAt = cursor.getLong(3)
+                    val lastTitle = cursor.getStringOrNull(4)
+                    val lastText = cursor.getStringOrNull(5)
+                    val lastBigText = cursor.getStringOrNull(6)
+                    val lastImagePath = cursor.getStringOrNull(7)
+                    val lastActionUri = cursor.getStringOrNull(8)
+                    val withinWindow = isInitialSync || postedAt <= lastPostedAt + 1000L
+                    val samePayload = lastTitle == title && lastText == text && lastBigText == bigText
+                    if (removedAtNull && withinWindow && (lastHash == contentHash || samePayload)) {
+                        val patch = ContentValues()
+                        if (lastImagePath.isNullOrBlank() && imagePathProvider != null) {
+                            val newImagePath = imagePathProvider.invoke()?.takeIf { it.isNotBlank() }
+                            if (newImagePath != null) {
+                                patch.put(COL_IMAGE_PATH, newImagePath)
+                                patch.put(COL_CONTENT_HASH, contentHash)
+                            }
+                        }
+                        if (lastActionUri.isNullOrBlank() && !actionUri.isNullOrBlank()) {
+                            patch.put(COL_ACTION_URI, actionUri)
+                        }
+                        if (patch.size() > 0) {
+                            db.update(TABLE_NOTIFICATIONS, patch, "$COL_ID = ?", arrayOf(existingId.toString()))
+                        }
                         return null
                     }
                 }
             }
         }
 
-        val (isDeletedNotice, deletedOriginalText) = detectDeletedMessage(
+        if (category == "call" && (notificationKey == null || !notificationKey.startsWith("call_log_"))) {
+            val minPosted = postedAt - 120_000L
+            val maxPosted = postedAt + 120_000L
+            db.rawQuery(
+                """
+                SELECT $COL_TITLE, $COL_SUB_TEXT, $COL_POSTED_AT FROM $TABLE_NOTIFICATIONS
+                WHERE $COL_PACKAGE_NAME = ?
+                  AND $COL_NOTIFICATION_KEY LIKE 'call_log_%'
+                  AND $COL_POSTED_AT BETWEEN ? AND ?
+                ORDER BY ABS($COL_POSTED_AT - ?) ASC
+                LIMIT 5
+                """.trimIndent(),
+                arrayOf(packageName, minPosted.toString(), maxPosted.toString(), postedAt.toString())
+            ).use { cursor ->
+                while (cursor.moveToNext()) {
+                    val logTitle = cursor.getStringOrNull(0)
+                    val logSub = cursor.getStringOrNull(1)
+                    val logPostedAt = cursor.getLong(2)
+                    if (callersMatch(logTitle, logSub, title, subText, kotlin.math.abs(logPostedAt - postedAt))) {
+                        return null
+                    }
+                }
+            }
+        }
+
+        val (isDeletedNotice, deletedOriginalText, recoveredImagePath) = detectDeletedMessage(
             db = db,
             notificationKey = notificationKey,
             packageName = packageName,
@@ -197,6 +257,9 @@ class NotificationDatabaseHelper private constructor(context: Context) :
             bigText = bigText,
             capturedAt = capturedAt,
         )
+
+        val resolvedImagePath = imagePathProvider?.invoke()?.takeIf { it.isNotBlank() }
+            ?: recoveredImagePath?.takeIf { it.isNotBlank() }
 
         val values = ContentValues().apply {
             put(COL_NOTIFICATION_KEY, notificationKey)
@@ -222,6 +285,16 @@ class NotificationDatabaseHelper private constructor(context: Context) :
                 put(COL_DELETED_ORIGINAL_TEXT, deletedOriginalText)
             } else {
                 putNull(COL_DELETED_ORIGINAL_TEXT)
+            }
+            if (resolvedImagePath != null) {
+                put(COL_IMAGE_PATH, resolvedImagePath)
+            } else {
+                putNull(COL_IMAGE_PATH)
+            }
+            if (!actionUri.isNullOrBlank()) {
+                put(COL_ACTION_URI, actionUri)
+            } else {
+                putNull(COL_ACTION_URI)
             }
         }
 
@@ -249,6 +322,8 @@ class NotificationDatabaseHelper private constructor(context: Context) :
             "isStarred" to false,
             "isDeletedNotice" to isDeletedNotice,
             "deletedOriginalText" to deletedOriginalText,
+            "imagePath" to resolvedImagePath,
+            "actionUri" to actionUri?.takeIf { it.isNotBlank() },
         )
     }
 
@@ -260,10 +335,10 @@ class NotificationDatabaseHelper private constructor(context: Context) :
         text: String?,
         bigText: String?,
         capturedAt: Long,
-    ): Pair<Boolean, String?> {
+    ): Triple<Boolean, String?, String?> {
         val newBody = bigText?.trim()?.takeIf { it.isNotEmpty() }
             ?: text?.trim()?.takeIf { it.isNotEmpty() }
-            ?: return false to null
+            ?: return Triple(false, null, null)
 
         val explicitDelete = isExplicitDeletedPhrase(newBody) ||
             (title != null && isExplicitDeletedPhrase(title))
@@ -275,7 +350,7 @@ class NotificationDatabaseHelper private constructor(context: Context) :
             val queryArgs: Array<String>
             if (!notificationKey.isNullOrEmpty() && !title.isNullOrBlank()) {
                 querySql = """
-                    SELECT $COL_TEXT, $COL_BIG_TEXT FROM $TABLE_NOTIFICATIONS
+                    SELECT $COL_TEXT, $COL_BIG_TEXT, $COL_IMAGE_PATH FROM $TABLE_NOTIFICATIONS
                     WHERE $COL_PACKAGE_NAME = ?
                       AND ($COL_NOTIFICATION_KEY = ? OR $COL_TITLE = ?)
                       AND $COL_IS_DELETED_NOTICE = 0
@@ -286,7 +361,7 @@ class NotificationDatabaseHelper private constructor(context: Context) :
                 queryArgs = arrayOf(packageName, notificationKey, title, cutoff.toString())
             } else if (!notificationKey.isNullOrEmpty()) {
                 querySql = """
-                    SELECT $COL_TEXT, $COL_BIG_TEXT FROM $TABLE_NOTIFICATIONS
+                    SELECT $COL_TEXT, $COL_BIG_TEXT, $COL_IMAGE_PATH FROM $TABLE_NOTIFICATIONS
                     WHERE $COL_PACKAGE_NAME = ?
                       AND $COL_NOTIFICATION_KEY = ?
                       AND $COL_IS_DELETED_NOTICE = 0
@@ -297,7 +372,7 @@ class NotificationDatabaseHelper private constructor(context: Context) :
                 queryArgs = arrayOf(packageName, notificationKey, cutoff.toString())
             } else if (!title.isNullOrBlank()) {
                 querySql = """
-                    SELECT $COL_TEXT, $COL_BIG_TEXT FROM $TABLE_NOTIFICATIONS
+                    SELECT $COL_TEXT, $COL_BIG_TEXT, $COL_IMAGE_PATH FROM $TABLE_NOTIFICATIONS
                     WHERE $COL_PACKAGE_NAME = ?
                       AND $COL_TITLE = ?
                       AND $COL_IS_DELETED_NOTICE = 0
@@ -307,13 +382,14 @@ class NotificationDatabaseHelper private constructor(context: Context) :
                 """.trimIndent()
                 queryArgs = arrayOf(packageName, title, cutoff.toString())
             } else {
-                return true to null
+                return Triple(true, null, null)
             }
 
             db.rawQuery(querySql, queryArgs).use { cursor ->
                 while (cursor.moveToNext()) {
                     val prevText = cursor.getStringOrNull(0)
                     val prevBig = cursor.getStringOrNull(1)
+                    val prevImg = cursor.getStringOrNull(2)
                     val prevBody = prevBig?.trim()?.takeIf { it.isNotEmpty() }
                         ?: prevText?.trim()?.takeIf { it.isNotEmpty() }
                         ?: continue
@@ -328,10 +404,10 @@ class NotificationDatabaseHelper private constructor(context: Context) :
                     } else {
                         prevBody
                     }
-                    return true to recovered
+                    return Triple(true, recovered, prevImg)
                 }
             }
-            return true to null
+            return Triple(true, null, null)
         }
 
         // Silent unsent detection (e.g. Telegram removing a line from active unread notification)
@@ -339,7 +415,7 @@ class NotificationDatabaseHelper private constructor(context: Context) :
             val cutoff = capturedAt - (12L * 60L * 60L * 1000L)
             db.rawQuery(
                 """
-                SELECT $COL_TEXT, $COL_BIG_TEXT FROM $TABLE_NOTIFICATIONS
+                SELECT $COL_TEXT, $COL_BIG_TEXT, $COL_IMAGE_PATH FROM $TABLE_NOTIFICATIONS
                 WHERE $COL_NOTIFICATION_KEY = ?
                   AND $COL_REMOVED_AT IS NULL
                   AND $COL_IS_DELETED_NOTICE = 0
@@ -350,6 +426,7 @@ class NotificationDatabaseHelper private constructor(context: Context) :
                 arrayOf(notificationKey, cutoff.toString())
             ).use { cursor ->
                 if (cursor.moveToFirst()) {
+                    val prevImg = cursor.getStringOrNull(2)
                     val prevBody = cursor.getStringOrNull(1)?.trim()?.takeIf { it.isNotEmpty() }
                         ?: cursor.getStringOrNull(0)?.trim()?.takeIf { it.isNotEmpty() }
                     if (prevBody != null) {
@@ -357,7 +434,7 @@ class NotificationDatabaseHelper private constructor(context: Context) :
                         if (prevLines.size > newLines.size && newLines.all { prevLines.contains(it) }) {
                             val removed = prevLines.filterNot { newLines.contains(it) }
                             if (removed.isNotEmpty()) {
-                                return true to removed.joinToString("\n")
+                                return Triple(true, removed.joinToString("\n"), prevImg)
                             }
                         }
                     }
@@ -365,7 +442,7 @@ class NotificationDatabaseHelper private constructor(context: Context) :
             }
         }
 
-        return false to null
+        return Triple(false, null, null)
     }
 
     private fun isExplicitDeletedPhrase(value: String): Boolean {
@@ -423,6 +500,37 @@ class NotificationDatabaseHelper private constructor(context: Context) :
             }
         }
 
+        if (existingId == null) {
+            val minPosted = postedAt - 120_000L
+            val maxPosted = postedAt + 120_000L
+            db.rawQuery(
+                """
+                SELECT $COL_ID, $COL_CONTENT_HASH, $COL_IS_STARRED, $COL_NOTIFICATION_KEY, $COL_TITLE, $COL_SUB_TEXT, $COL_POSTED_AT
+                FROM $TABLE_NOTIFICATIONS
+                WHERE $COL_PACKAGE_NAME = ?
+                  AND ($COL_NOTIFICATION_KEY IS NULL OR $COL_NOTIFICATION_KEY NOT LIKE 'call_log_%')
+                  AND ($COL_CATEGORY = 'call' OR $COL_CHANNEL_ID LIKE '%call%')
+                  AND $COL_POSTED_AT BETWEEN ? AND ?
+                ORDER BY ABS($COL_POSTED_AT - ?) ASC, $COL_ID DESC
+                LIMIT 10
+                """.trimIndent(),
+                arrayOf(packageName, minPosted.toString(), maxPosted.toString(), postedAt.toString())
+            ).use { cursor ->
+                while (cursor.moveToNext()) {
+                    val candTitle = cursor.getStringOrNull(4)
+                    val candSub = cursor.getStringOrNull(5)
+                    val candPosted = cursor.getLong(6)
+                    if (callersMatch(title, subText, candTitle, candSub, kotlin.math.abs(candPosted - postedAt))) {
+                        existingId = cursor.getLong(0)
+                        existingHash = cursor.getString(1)
+                        existingStarred = cursor.getInt(2) == 1
+                        matchedKey = cursor.getStringOrNull(3) ?: callLogKey
+                        break
+                    }
+                }
+            }
+        }
+
         if (existingId != null) {
             if (existingHash == contentHash && matchedKey == callLogKey) {
                 return null to false
@@ -433,8 +541,13 @@ class NotificationDatabaseHelper private constructor(context: Context) :
                 put(COL_APP_NAME, appName)
                 put(COL_TITLE, title)
                 put(COL_TEXT, text)
+                putNull(COL_BIG_TEXT)
                 if (subText != null) put(COL_SUB_TEXT, subText) else putNull(COL_SUB_TEXT)
+                put(COL_CATEGORY, "call")
                 put(COL_CHANNEL_ID, channelId)
+                put(COL_POSTED_AT, postedAt)
+                put(COL_CAPTURED_AT, postedAt)
+                put(COL_IS_ONGOING, 0)
                 if (removedAt != null) put(COL_REMOVED_AT, removedAt) else putNull(COL_REMOVED_AT)
                 put(COL_CONTENT_HASH, contentHash)
             }
@@ -528,15 +641,297 @@ class NotificationDatabaseHelper private constructor(context: Context) :
             """
             UPDATE $TABLE_NOTIFICATIONS
             SET $COL_REMOVED_AT = ?
-            WHERE $COL_ID = (
-                SELECT $COL_ID FROM $TABLE_NOTIFICATIONS
-                WHERE $COL_NOTIFICATION_KEY = ? AND $COL_REMOVED_AT IS NULL
-                ORDER BY $COL_CAPTURED_AT DESC
-                LIMIT 1
-            )
+            WHERE $COL_NOTIFICATION_KEY = ? AND $COL_REMOVED_AT IS NULL
             """.trimIndent(),
             arrayOf<Any>(removedAt, notificationKey)
         )
+    }
+
+    @Synchronized
+    fun upsertOngoingCallNotification(
+        notificationKey: String,
+        packageName: String,
+        appName: String,
+        title: String?,
+        text: String?,
+        bigText: String?,
+        subText: String?,
+        summaryText: String?,
+        conversationTitle: String?,
+        channelId: String?,
+        postedAt: Long,
+        capturedAt: Long,
+        contentHash: String,
+        isChronometerActive: Boolean = false,
+    ): Pair<Map<String, Any?>?, Boolean> {
+        val db = writableDatabase
+        db.rawQuery(
+            """
+            SELECT $COL_ID, $COL_TITLE, $COL_TEXT, $COL_BIG_TEXT, $COL_SUB_TEXT,
+                   $COL_SUMMARY_TEXT, $COL_CONVERSATION_TITLE, $COL_CHANNEL_ID,
+                   $COL_POSTED_AT, $COL_CAPTURED_AT, $COL_IS_STARRED, $COL_CONTENT_HASH
+            FROM $TABLE_NOTIFICATIONS
+            WHERE $COL_NOTIFICATION_KEY = ?
+              AND $COL_IS_ONGOING = 1
+              AND $COL_REMOVED_AT IS NULL
+            ORDER BY $COL_CAPTURED_AT DESC, $COL_ID DESC
+            LIMIT 1
+            """.trimIndent(),
+            arrayOf(notificationKey)
+        ).use { cursor ->
+            if (cursor.moveToFirst()) {
+                val id = cursor.getLong(0)
+                val oldTitle = cursor.getStringOrNull(1)
+                val oldText = cursor.getStringOrNull(2)
+                val oldBig = cursor.getStringOrNull(3)
+                val oldSub = cursor.getStringOrNull(4)
+                val oldSummary = cursor.getStringOrNull(5)
+                val oldConv = cursor.getStringOrNull(6)
+                val oldChannel = cursor.getStringOrNull(7)
+                val oldPosted = cursor.getLong(8)
+                val oldCaptured = cursor.getLong(9)
+                val oldStarred = cursor.getInt(10) == 1
+                val oldHash = cursor.getStringOrNull(11)
+
+                val wasRinging = isRingingCallText(oldTitle, oldText, oldBig, oldSub)
+                val nowRinging = isRingingCallText(title, text, bigText, subText)
+                val upgradedFromRinging = wasRinging && (!nowRinging || isChronometerActive)
+
+                if (!upgradedFromRinging) {
+                    val oldSig = normalizeCallSignature(oldTitle, oldText, oldBig)
+                    val newSig = normalizeCallSignature(title, text, bigText)
+                    if (oldHash == contentHash || (oldSig.isNotEmpty() && oldSig == newSig)) {
+                        return null to true
+                    }
+                }
+
+                val nextPostedAt = if (upgradedFromRinging) postedAt else oldPosted
+                val nextCapturedAt = if (upgradedFromRinging) capturedAt else oldCaptured
+                val nextTitle = title ?: oldTitle
+                val nextText = text ?: oldText
+                val nextBig = bigText ?: oldBig
+                val nextSub = subText ?: oldSub
+                val nextSummary = summaryText ?: oldSummary
+                val nextConv = conversationTitle ?: oldConv
+                val nextChannel = channelId ?: oldChannel
+
+                val values = ContentValues().apply {
+                    put(COL_APP_NAME, appName)
+                    put(COL_TITLE, nextTitle)
+                    put(COL_TEXT, nextText)
+                    put(COL_BIG_TEXT, nextBig)
+                    put(COL_SUB_TEXT, nextSub)
+                    put(COL_SUMMARY_TEXT, nextSummary)
+                    put(COL_CONVERSATION_TITLE, nextConv)
+                    put(COL_CATEGORY, "call")
+                    put(COL_CHANNEL_ID, nextChannel)
+                    put(COL_POSTED_AT, nextPostedAt)
+                    put(COL_CAPTURED_AT, nextCapturedAt)
+                    put(COL_CONTENT_HASH, contentHash)
+                }
+                db.update(TABLE_NOTIFICATIONS, values, "$COL_ID = ?", arrayOf(id.toString()))
+                return mapOf(
+                    "id" to id,
+                    "notificationKey" to notificationKey,
+                    "packageName" to packageName,
+                    "appName" to appName,
+                    "title" to nextTitle,
+                    "text" to nextText,
+                    "bigText" to nextBig,
+                    "subText" to nextSub,
+                    "summaryText" to nextSummary,
+                    "conversationTitle" to nextConv,
+                    "category" to "call",
+                    "channelId" to nextChannel,
+                    "postedAt" to nextPostedAt,
+                    "capturedAt" to nextCapturedAt,
+                    "removedAt" to null,
+                    "isOngoing" to true,
+                    "isGroupSummary" to false,
+                    "isStarred" to oldStarred,
+                    "isDeletedNotice" to false,
+                    "deletedOriginalText" to null,
+                ) to true
+            }
+        }
+        return null to false
+    }
+
+    @Synchronized
+    fun closeActiveCallNotification(
+        notificationKey: String?,
+        packageName: String,
+        title: String?,
+        endedAtMs: Long,
+    ): Map<String, Any?>? {
+        val db = writableDatabase
+        val cutoff = endedAtMs - (6L * 60L * 60L * 1000L)
+        var targetId: Long? = null
+        var rowMap: Map<String, Any?>? = null
+
+        val sql = if (!notificationKey.isNullOrEmpty()) {
+            """
+            SELECT $COL_ID, $COL_NOTIFICATION_KEY, $COL_PACKAGE_NAME, $COL_APP_NAME,
+                   $COL_TITLE, $COL_TEXT, $COL_BIG_TEXT, $COL_SUB_TEXT, $COL_SUMMARY_TEXT,
+                   $COL_CONVERSATION_TITLE, $COL_CATEGORY, $COL_CHANNEL_ID,
+                   $COL_POSTED_AT, $COL_CAPTURED_AT, $COL_REMOVED_AT,
+                   $COL_IS_ONGOING, $COL_IS_GROUP_SUMMARY, $COL_IS_STARRED,
+                   $COL_IS_DELETED_NOTICE, $COL_DELETED_ORIGINAL_TEXT, $COL_IMAGE_PATH, $COL_ACTION_URI
+            FROM $TABLE_NOTIFICATIONS
+            WHERE ($COL_NOTIFICATION_KEY = ? OR ($COL_PACKAGE_NAME = ? AND $COL_CATEGORY = 'call'))
+              AND $COL_IS_ONGOING = 1
+              AND $COL_REMOVED_AT IS NULL
+              AND $COL_CAPTURED_AT >= ?
+            ORDER BY CASE WHEN $COL_NOTIFICATION_KEY = ? THEN 0 ELSE 1 END,
+                     $COL_CAPTURED_AT DESC, $COL_ID DESC
+            LIMIT 5
+            """.trimIndent()
+        } else {
+            """
+            SELECT $COL_ID, $COL_NOTIFICATION_KEY, $COL_PACKAGE_NAME, $COL_APP_NAME,
+                   $COL_TITLE, $COL_TEXT, $COL_BIG_TEXT, $COL_SUB_TEXT, $COL_SUMMARY_TEXT,
+                   $COL_CONVERSATION_TITLE, $COL_CATEGORY, $COL_CHANNEL_ID,
+                   $COL_POSTED_AT, $COL_CAPTURED_AT, $COL_REMOVED_AT,
+                   $COL_IS_ONGOING, $COL_IS_GROUP_SUMMARY, $COL_IS_STARRED,
+                   $COL_IS_DELETED_NOTICE, $COL_DELETED_ORIGINAL_TEXT, $COL_IMAGE_PATH, $COL_ACTION_URI
+            FROM $TABLE_NOTIFICATIONS
+            WHERE $COL_PACKAGE_NAME = ?
+              AND $COL_CATEGORY = 'call'
+              AND $COL_IS_ONGOING = 1
+              AND $COL_REMOVED_AT IS NULL
+              AND $COL_CAPTURED_AT >= ?
+            ORDER BY $COL_CAPTURED_AT DESC, $COL_ID DESC
+            LIMIT 5
+            """.trimIndent()
+        }
+
+        val args = if (!notificationKey.isNullOrEmpty()) {
+            arrayOf(notificationKey, packageName, cutoff.toString(), notificationKey)
+        } else {
+            arrayOf(packageName, cutoff.toString())
+        }
+
+        db.rawQuery(sql, args).use { cursor ->
+            while (cursor.moveToNext()) {
+                val candKey = cursor.getStringOrNull(1)
+                val candTitle = cursor.getStringOrNull(4)
+                val sameKey = !notificationKey.isNullOrEmpty() && candKey == notificationKey
+                val titleTrim = title?.trim().orEmpty()
+                val candTrim = candTitle?.trim().orEmpty()
+                val sameCaller = (titleTrim.isNotEmpty() && candTrim.equals(titleTrim, ignoreCase = true)) ||
+                    ((titleTrim.isEmpty() || isGenericCallLabel(titleTrim.lowercase())) &&
+                        (candTrim.isEmpty() || isGenericCallLabel(candTrim.lowercase())))
+                if (sameKey || sameCaller) {
+                    targetId = cursor.getLong(0)
+                    rowMap = cursorToMap(cursor).toMutableMap().apply {
+                        put("removedAt", endedAtMs)
+                    }
+                    break
+                }
+            }
+        }
+
+        val id = targetId ?: return null
+        db.execSQL(
+            "UPDATE $TABLE_NOTIFICATIONS SET $COL_REMOVED_AT = ? WHERE $COL_ID = ?",
+            arrayOf<Any>(endedAtMs, id)
+        )
+        return rowMap
+    }
+
+    @Synchronized
+    fun reconcileStaleOngoingCalls(
+        activeKeys: Set<String>,
+        nowMs: Long,
+    ): List<Map<String, Any?>> {
+        val db = writableDatabase
+        val closedRows = mutableListOf<Map<String, Any?>>()
+        val toClose = mutableListOf<Pair<Long, Long>>()
+        db.rawQuery(
+            """
+            SELECT $COL_ID, $COL_NOTIFICATION_KEY, $COL_PACKAGE_NAME, $COL_APP_NAME,
+                   $COL_TITLE, $COL_TEXT, $COL_BIG_TEXT, $COL_SUB_TEXT, $COL_SUMMARY_TEXT,
+                   $COL_CONVERSATION_TITLE, $COL_CATEGORY, $COL_CHANNEL_ID,
+                   $COL_POSTED_AT, $COL_CAPTURED_AT, $COL_REMOVED_AT,
+                   $COL_IS_ONGOING, $COL_IS_GROUP_SUMMARY, $COL_IS_STARRED,
+                   $COL_IS_DELETED_NOTICE, $COL_DELETED_ORIGINAL_TEXT, $COL_IMAGE_PATH, $COL_ACTION_URI
+            FROM $TABLE_NOTIFICATIONS
+            WHERE $COL_IS_ONGOING = 1
+              AND $COL_REMOVED_AT IS NULL
+              AND ($COL_NOTIFICATION_KEY IS NULL OR $COL_NOTIFICATION_KEY NOT LIKE 'call_log_%')
+            ORDER BY $COL_CAPTURED_AT DESC
+            LIMIT 100
+            """.trimIndent(),
+            null
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                val id = cursor.getLong(0)
+                val key = cursor.getStringOrNull(1)
+                if (key != null && activeKeys.contains(key)) continue
+                val capturedAt = cursor.getLong(13)
+                val endAt = if (nowMs >= capturedAt && (nowMs - capturedAt) <= 15L * 60_000L) {
+                    nowMs
+                } else {
+                    capturedAt
+                }
+                toClose.add(id to endAt)
+                closedRows.add(
+                    cursorToMap(cursor).toMutableMap().apply {
+                        put("removedAt", endAt)
+                    }
+                )
+            }
+        }
+        if (toClose.isEmpty()) return emptyList()
+        db.beginTransaction()
+        try {
+            for ((id, endAt) in toClose) {
+                db.execSQL(
+                    "UPDATE $TABLE_NOTIFICATIONS SET $COL_REMOVED_AT = ? WHERE $COL_ID = ?",
+                    arrayOf<Any>(endAt, id)
+                )
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        return closedRows
+    }
+
+    private fun isRingingCallText(
+        title: String?,
+        text: String?,
+        bigText: String?,
+        subText: String?,
+    ): Boolean {
+        val combined = listOfNotNull(title, text, bigText, subText)
+            .joinToString(" ")
+            .lowercase()
+        val isActive = combined.contains("ongoing") ||
+            combined.contains("in call") ||
+            combined.contains("active call") ||
+            combined.contains("connected") ||
+            combined.contains("on call") ||
+            combined.contains("tap to return") ||
+            combined.contains("in progress")
+        if (isActive) return false
+        return combined.contains("incoming") ||
+            combined.contains("ringing") ||
+            combined.contains("dialing") ||
+            combined.contains("calling") ||
+            combined.contains("connecting") ||
+            combined.contains("reconnecting") ||
+            combined.contains("waiting")
+    }
+
+    private fun normalizeCallSignature(
+        title: String?,
+        text: String?,
+        bigText: String?,
+    ): String {
+        val raw = listOfNotNull(title, text, bigText).joinToString("|").trim().lowercase()
+        if (raw.isEmpty()) return ""
+        return raw.replace(Regex("\\b\\d{1,2}:\\d{2}(:\\d{2})?\\b"), "").replace(Regex("\\s+"), " ").trim()
     }
 
     private data class SearchToken(
@@ -775,7 +1170,7 @@ class NotificationDatabaseHelper private constructor(context: Context) :
                    $COL_CONVERSATION_TITLE, $COL_CATEGORY, $COL_CHANNEL_ID,
                    $COL_POSTED_AT, $COL_CAPTURED_AT, $COL_REMOVED_AT,
                    $COL_IS_ONGOING, $COL_IS_GROUP_SUMMARY, $COL_IS_STARRED,
-                   $COL_IS_DELETED_NOTICE, $COL_DELETED_ORIGINAL_TEXT
+                   $COL_IS_DELETED_NOTICE, $COL_DELETED_ORIGINAL_TEXT, $COL_IMAGE_PATH, $COL_ACTION_URI
             FROM $TABLE_NOTIFICATIONS
             $whereSql
             $orderSql
@@ -838,7 +1233,7 @@ class NotificationDatabaseHelper private constructor(context: Context) :
                    $COL_CONVERSATION_TITLE, $COL_CATEGORY, $COL_CHANNEL_ID,
                    $COL_POSTED_AT, $COL_CAPTURED_AT, $COL_REMOVED_AT,
                    $COL_IS_ONGOING, $COL_IS_GROUP_SUMMARY, $COL_IS_STARRED,
-                   $COL_IS_DELETED_NOTICE, $COL_DELETED_ORIGINAL_TEXT
+                   $COL_IS_DELETED_NOTICE, $COL_DELETED_ORIGINAL_TEXT, $COL_IMAGE_PATH, $COL_ACTION_URI
             FROM $TABLE_NOTIFICATIONS
             WHERE ${whereClauses.joinToString(" AND ")}
             ORDER BY $COL_CAPTURED_AT DESC, $COL_ID DESC
@@ -1139,8 +1534,11 @@ class NotificationDatabaseHelper private constructor(context: Context) :
 
         val dbFile = appContext.getDatabasePath(DATABASE_NAME)
         val walFile = File(dbFile.path + "-wal")
-        val dbSizeBytes = (if (dbFile.exists()) dbFile.length() else 0L) +
-            (if (walFile.exists()) walFile.length() else 0L)
+        val shmFile = File(dbFile.path + "-shm")
+        val dbFileBytes = (if (dbFile.exists()) dbFile.length() else 0L) +
+            (if (walFile.exists()) walFile.length() else 0L) +
+            (if (shmFile.exists()) shmFile.length() else 0L)
+        val (imageBytes, imageCount) = NotificationImageHelper.getImagesStorageStats(appContext)
 
         return mapOf(
             "totalCount" to totalCount,
@@ -1149,8 +1547,262 @@ class NotificationDatabaseHelper private constructor(context: Context) :
             "appCount" to appCount,
             "oldestAt" to oldestAt,
             "newestAt" to newestAt,
-            "dbSizeBytes" to dbSizeBytes,
+            "dbFileBytes" to dbFileBytes,
+            "imageBytes" to imageBytes,
+            "imageCount" to imageCount,
+            "dbSizeBytes" to (dbFileBytes + imageBytes),
         )
+    }
+
+    fun getStorageBreakdown(): Map<String, Any?> {
+        val db = readableDatabase
+        val startOfToday = Calendar.getInstance().apply {
+            set(Calendar.HOUR_OF_DAY, 0)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
+
+        var totalCount = 0L
+        var starredCount = 0L
+        var todayCount = 0L
+        db.rawQuery(
+            """
+            SELECT COUNT(*),
+                   COALESCE(SUM($COL_IS_STARRED), 0),
+                   COALESCE(SUM(CASE WHEN $COL_CAPTURED_AT >= ? THEN 1 ELSE 0 END), 0)
+            FROM $TABLE_NOTIFICATIONS
+            """.trimIndent(),
+            arrayOf(startOfToday.toString())
+        ).use { cursor ->
+            if (cursor.moveToFirst()) {
+                totalCount = cursor.getLong(0)
+                starredCount = cursor.getLong(1)
+                todayCount = cursor.getLong(2)
+            }
+        }
+
+        val apps = mutableListOf<Map<String, Any?>>()
+        db.rawQuery(
+            """
+            SELECT $COL_PACKAGE_NAME,
+                   MAX($COL_APP_NAME) AS app_name,
+                   COUNT(*) AS total_count,
+                   COALESCE(SUM($COL_IS_STARRED), 0) AS starred_count,
+                   COALESCE(SUM(CASE WHEN $COL_IMAGE_PATH IS NOT NULL AND $COL_IMAGE_PATH != '' THEN 1 ELSE 0 END), 0) AS image_count,
+                   MAX($COL_CAPTURED_AT) AS latest_at,
+                   MIN($COL_CAPTURED_AT) AS oldest_at
+            FROM $TABLE_NOTIFICATIONS
+            GROUP BY $COL_PACKAGE_NAME
+            ORDER BY total_count DESC, latest_at DESC
+            """.trimIndent(),
+            null
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                apps.add(
+                    mapOf(
+                        "packageName" to cursor.getString(0),
+                        "appName" to cursor.getString(1),
+                        "totalCount" to cursor.getLong(2),
+                        "starredCount" to cursor.getLong(3),
+                        "imageCount" to cursor.getLong(4),
+                        "latestAt" to cursor.getLong(5),
+                        "oldestAt" to cursor.getLong(6),
+                    )
+                )
+            }
+        }
+
+        val dbFile = appContext.getDatabasePath(DATABASE_NAME)
+        val walFile = File(dbFile.path + "-wal")
+        val shmFile = File(dbFile.path + "-shm")
+        val dbFileBytes = (if (dbFile.exists()) dbFile.length() else 0L) +
+            (if (walFile.exists()) walFile.length() else 0L) +
+            (if (shmFile.exists()) shmFile.length() else 0L)
+        val (imageBytes, imageCount) = NotificationImageHelper.getImagesStorageStats(appContext)
+
+        return mapOf(
+            "dbFileBytes" to dbFileBytes,
+            "imageBytes" to imageBytes,
+            "imageCount" to imageCount,
+            "totalSizeBytes" to (dbFileBytes + imageBytes),
+            "totalCount" to totalCount,
+            "starredCount" to starredCount,
+            "todayCount" to todayCount,
+            "apps" to apps,
+        )
+    }
+
+    private fun buildStorageDeleteWhere(
+        packageNames: List<String>?,
+        fromMs: Long?,
+        toMs: Long?,
+        olderThanDays: Int?,
+        includeStarred: Boolean,
+    ): Pair<String, Array<String>> {
+        val clauses = mutableListOf<String>()
+        val args = mutableListOf<String>()
+
+        val cleanPkgs = packageNames?.filter { it.isNotBlank() }?.distinct().orEmpty()
+        if (cleanPkgs.size == 1) {
+            clauses.add("$COL_PACKAGE_NAME = ?")
+            args.add(cleanPkgs.first())
+        } else if (cleanPkgs.size > 1) {
+            val placeholders = cleanPkgs.joinToString(",") { "?" }
+            clauses.add("$COL_PACKAGE_NAME IN ($placeholders)")
+            args.addAll(cleanPkgs)
+        }
+
+        if (olderThanDays != null && olderThanDays > 0) {
+            val cutoff = System.currentTimeMillis() - (olderThanDays.toLong() * 24L * 60L * 60L * 1000L)
+            clauses.add("$COL_CAPTURED_AT < ?")
+            args.add(cutoff.toString())
+        }
+        if (fromMs != null) {
+            clauses.add("$COL_CAPTURED_AT >= ?")
+            args.add(fromMs.toString())
+        }
+        if (toMs != null) {
+            clauses.add("$COL_CAPTURED_AT <= ?")
+            args.add(toMs.toString())
+        }
+        if (!includeStarred) {
+            clauses.add("$COL_IS_STARRED = 0")
+        }
+
+        val whereSql = if (clauses.isEmpty()) "" else clauses.joinToString(" AND ")
+        return whereSql to args.toTypedArray()
+    }
+
+    fun previewStorageDeletion(
+        packageNames: List<String>? = null,
+        fromMs: Long? = null,
+        toMs: Long? = null,
+        olderThanDays: Int? = null,
+        includeStarred: Boolean = false,
+    ): Map<String, Any> {
+        val (whereSql, args) = buildStorageDeleteWhere(
+            packageNames = packageNames,
+            fromMs = fromMs,
+            toMs = toMs,
+            olderThanDays = olderThanDays,
+            includeStarred = includeStarred,
+        )
+        val fullWhere = if (whereSql.isEmpty()) "" else "WHERE $whereSql"
+        readableDatabase.rawQuery(
+            """
+            SELECT COUNT(*),
+                   COALESCE(SUM(CASE WHEN $COL_IMAGE_PATH IS NOT NULL AND $COL_IMAGE_PATH != '' THEN 1 ELSE 0 END), 0)
+            FROM $TABLE_NOTIFICATIONS
+            $fullWhere
+            """.trimIndent(),
+            args
+        ).use { cursor ->
+            if (cursor.moveToFirst()) {
+                return mapOf(
+                    "count" to cursor.getLong(0),
+                    "imageCount" to cursor.getLong(1),
+                )
+            }
+        }
+        return mapOf("count" to 0L, "imageCount" to 0L)
+    }
+
+    @Synchronized
+    fun deleteNotificationsByFilter(
+        packageNames: List<String>? = null,
+        fromMs: Long? = null,
+        toMs: Long? = null,
+        olderThanDays: Int? = null,
+        includeStarred: Boolean = false,
+    ): Int {
+        val (whereSql, args) = buildStorageDeleteWhere(
+            packageNames = packageNames,
+            fromMs = fromMs,
+            toMs = toMs,
+            olderThanDays = olderThanDays,
+            includeStarred = includeStarred,
+        )
+        val fullWhere = if (whereSql.isEmpty()) "" else "WHERE $whereSql"
+        val db = writableDatabase
+        val imagePaths = mutableListOf<String>()
+        var deleted = 0
+
+        db.beginTransaction()
+        try {
+            val callKeySql = if (whereSql.isEmpty()) {
+                "SELECT $COL_NOTIFICATION_KEY FROM $TABLE_NOTIFICATIONS WHERE $COL_NOTIFICATION_KEY LIKE 'call_log_%'"
+            } else {
+                "SELECT $COL_NOTIFICATION_KEY FROM $TABLE_NOTIFICATIONS WHERE ($whereSql) AND $COL_NOTIFICATION_KEY LIKE 'call_log_%'"
+            }
+            db.rawQuery(callKeySql, args).use { cursor ->
+                while (cursor.moveToNext()) {
+                    if (!cursor.isNull(0)) {
+                        db.execSQL(
+                            "INSERT OR IGNORE INTO $TABLE_DELETED_CALL_KEYS($COL_NOTIFICATION_KEY) VALUES (?)",
+                            arrayOf(cursor.getString(0))
+                        )
+                    }
+                }
+            }
+
+            db.rawQuery(
+                "SELECT DISTINCT $COL_IMAGE_PATH FROM $TABLE_NOTIFICATIONS $fullWhere",
+                args
+            ).use { cursor ->
+                while (cursor.moveToNext()) {
+                    val p = cursor.getStringOrNull(0)
+                    if (!p.isNullOrBlank()) imagePaths.add(p)
+                }
+            }
+
+            deleted = db.delete(
+                TABLE_NOTIFICATIONS,
+                if (whereSql.isEmpty()) null else whereSql,
+                if (whereSql.isEmpty()) null else args,
+            )
+            deleteUnusedImageFiles(db, imagePaths)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+
+        if (deleted > 0) {
+            compactDatabase(db)
+        }
+        return deleted
+    }
+
+    @Synchronized
+    fun clearSavedImages(): Map<String, Any> {
+        val db = writableDatabase
+        db.execSQL("UPDATE $TABLE_NOTIFICATIONS SET $COL_IMAGE_PATH = NULL WHERE $COL_IMAGE_PATH IS NOT NULL")
+        val (freedBytes, removedFiles) = NotificationImageHelper.clearAllImages(appContext)
+        return mapOf(
+            "freedBytes" to freedBytes,
+            "removedFiles" to removedFiles,
+        )
+    }
+
+    private fun compactDatabase(db: SQLiteDatabase) {
+        try {
+            db.rawQuery("PRAGMA wal_checkpoint(TRUNCATE)", null).use { it.moveToFirst() }
+            db.execSQL("VACUUM")
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun deleteUnusedImageFiles(db: SQLiteDatabase, candidatePaths: List<String>) {
+        if (candidatePaths.isEmpty()) return
+        for (path in candidatePaths.distinct()) {
+            val stillUsed = db.rawQuery(
+                "SELECT 1 FROM $TABLE_NOTIFICATIONS WHERE $COL_IMAGE_PATH = ? LIMIT 1",
+                arrayOf(path)
+            ).use { it.moveToFirst() }
+            if (!stillUsed) {
+                NotificationImageHelper.deleteFileQuietly(path)
+            }
+        }
     }
 
     @Synchronized
@@ -1169,25 +1821,31 @@ class NotificationDatabaseHelper private constructor(context: Context) :
     @Synchronized
     fun deleteById(id: Long): Boolean {
         val db = writableDatabase
+        val imagePaths = mutableListOf<String>()
         db.rawQuery(
-            "SELECT $COL_NOTIFICATION_KEY FROM $TABLE_NOTIFICATIONS WHERE $COL_ID = ? LIMIT 1",
+            "SELECT $COL_NOTIFICATION_KEY, $COL_IMAGE_PATH FROM $TABLE_NOTIFICATIONS WHERE $COL_ID = ? LIMIT 1",
             arrayOf(id.toString())
         ).use { cursor ->
-            if (cursor.moveToFirst() && !cursor.isNull(0)) {
-                val key = cursor.getString(0)
-                if (key.startsWith("call_log_")) {
+            if (cursor.moveToFirst()) {
+                val key = cursor.getStringOrNull(0)
+                if (key != null && key.startsWith("call_log_")) {
                     db.execSQL(
                         "INSERT OR IGNORE INTO $TABLE_DELETED_CALL_KEYS($COL_NOTIFICATION_KEY) VALUES (?)",
                         arrayOf(key)
                     )
                 }
+                cursor.getStringOrNull(1)?.takeIf { it.isNotBlank() }?.let { imagePaths.add(it) }
             }
         }
-        return db.delete(
+        val ok = db.delete(
             TABLE_NOTIFICATIONS,
             "$COL_ID = ?",
             arrayOf(id.toString())
         ) > 0
+        if (ok) {
+            deleteUnusedImageFiles(db, imagePaths)
+        }
+        return ok
     }
 
     @Synchronized
@@ -1195,22 +1853,25 @@ class NotificationDatabaseHelper private constructor(context: Context) :
         if (ids.isEmpty()) return 0
         val db = writableDatabase
         var deleted = 0
+        val imagePaths = mutableListOf<String>()
         db.beginTransaction()
         try {
             for (chunk in ids.chunked(200)) {
                 val placeholders = chunk.joinToString(",") { "?" }
                 val args = chunk.map { it.toString() }.toTypedArray()
                 db.rawQuery(
-                    "SELECT $COL_NOTIFICATION_KEY FROM $TABLE_NOTIFICATIONS WHERE $COL_ID IN ($placeholders) AND $COL_NOTIFICATION_KEY LIKE 'call_log_%'",
+                    "SELECT $COL_NOTIFICATION_KEY, $COL_IMAGE_PATH FROM $TABLE_NOTIFICATIONS WHERE $COL_ID IN ($placeholders)",
                     args
                 ).use { cursor ->
                     while (cursor.moveToNext()) {
-                        if (!cursor.isNull(0)) {
+                        val key = cursor.getStringOrNull(0)
+                        if (key != null && key.startsWith("call_log_")) {
                             db.execSQL(
                                 "INSERT OR IGNORE INTO $TABLE_DELETED_CALL_KEYS($COL_NOTIFICATION_KEY) VALUES (?)",
-                                arrayOf(cursor.getString(0))
+                                arrayOf(key)
                             )
                         }
+                        cursor.getStringOrNull(1)?.takeIf { it.isNotBlank() }?.let { imagePaths.add(it) }
                     }
                 }
                 deleted += db.delete(
@@ -1219,6 +1880,7 @@ class NotificationDatabaseHelper private constructor(context: Context) :
                     args
                 )
             }
+            deleteUnusedImageFiles(db, imagePaths)
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -1228,39 +1890,12 @@ class NotificationDatabaseHelper private constructor(context: Context) :
 
     @Synchronized
     fun deleteOlderThan(cutoffMs: Long): Int {
-        val db = writableDatabase
-        db.execSQL(
-            """
-            INSERT OR IGNORE INTO $TABLE_DELETED_CALL_KEYS($COL_NOTIFICATION_KEY)
-            SELECT $COL_NOTIFICATION_KEY FROM $TABLE_NOTIFICATIONS
-            WHERE $COL_CAPTURED_AT < ? AND $COL_IS_STARRED = 0 AND $COL_NOTIFICATION_KEY LIKE 'call_log_%'
-            """.trimIndent(),
-            arrayOf(cutoffMs.toString())
-        )
-        return db.delete(
-            TABLE_NOTIFICATIONS,
-            "$COL_CAPTURED_AT < ? AND $COL_IS_STARRED = 0",
-            arrayOf(cutoffMs.toString())
-        )
+        return deleteNotificationsByFilter(toMs = cutoffMs - 1L, includeStarred = false)
     }
 
     @Synchronized
     fun clearAll(keepStarred: Boolean): Int {
-        val db = writableDatabase
-        val where = if (keepStarred) "$COL_IS_STARRED = 0" else null
-        val keyFilter = if (keepStarred) {
-            "$COL_IS_STARRED = 0 AND $COL_NOTIFICATION_KEY LIKE 'call_log_%'"
-        } else {
-            "$COL_NOTIFICATION_KEY LIKE 'call_log_%'"
-        }
-        db.execSQL(
-            """
-            INSERT OR IGNORE INTO $TABLE_DELETED_CALL_KEYS($COL_NOTIFICATION_KEY)
-            SELECT $COL_NOTIFICATION_KEY FROM $TABLE_NOTIFICATIONS
-            WHERE $keyFilter
-            """.trimIndent()
-        )
-        return db.delete(TABLE_NOTIFICATIONS, where, null)
+        return deleteNotificationsByFilter(includeStarred = !keepStarred)
     }
 
     fun exportToJsonFile(targetFile: File): Int {
@@ -1276,7 +1911,7 @@ class NotificationDatabaseHelper private constructor(context: Context) :
                                $COL_CONVERSATION_TITLE, $COL_CATEGORY, $COL_CHANNEL_ID,
                                $COL_POSTED_AT, $COL_CAPTURED_AT, $COL_REMOVED_AT,
                                $COL_IS_ONGOING, $COL_IS_GROUP_SUMMARY, $COL_IS_STARRED,
-                               $COL_IS_DELETED_NOTICE, $COL_DELETED_ORIGINAL_TEXT
+                               $COL_IS_DELETED_NOTICE, $COL_DELETED_ORIGINAL_TEXT, $COL_ACTION_URI
                         FROM $TABLE_NOTIFICATIONS
                         ORDER BY $COL_CAPTURED_AT DESC, $COL_ID DESC
                     """.trimIndent()
@@ -1307,6 +1942,7 @@ class NotificationDatabaseHelper private constructor(context: Context) :
                             writer.name("isStarred").value(cursor.getInt(17) == 1)
                             writer.name("isDeletedNotice").value(cursor.getInt(18) == 1)
                             writeNullableString(writer, "deletedOriginalText", cursor, 19)
+                            writeNullableString(writer, "actionUri", cursor, 20)
                             writer.endObject()
                             count++
                         }
@@ -1348,6 +1984,7 @@ class NotificationDatabaseHelper private constructor(context: Context) :
                         var isStarred = false
                         var isDeletedNotice = false
                         var deletedOriginalText: String? = null
+                        var actionUri: String? = null
 
                         reader.beginObject()
                         while (reader.hasNext()) {
@@ -1376,6 +2013,7 @@ class NotificationDatabaseHelper private constructor(context: Context) :
                                 "isStarred" -> isStarred = reader.nextBoolean()
                                 "isDeletedNotice" -> isDeletedNotice = reader.nextBoolean()
                                 "deletedOriginalText" -> deletedOriginalText = reader.nextString()
+                                "actionUri" -> actionUri = reader.nextString()
                                 else -> reader.skipValue()
                             }
                         }
@@ -1432,6 +2070,11 @@ class NotificationDatabaseHelper private constructor(context: Context) :
                             } else {
                                 putNull(COL_DELETED_ORIGINAL_TEXT)
                             }
+                            if (!actionUri.isNullOrBlank()) {
+                                put(COL_ACTION_URI, actionUri)
+                            } else {
+                                putNull(COL_ACTION_URI)
+                            }
                         }
                         val rowId = db.insert(TABLE_NOTIFICATIONS, null, values)
                         if (rowId > 0L) imported++ else skipped++
@@ -1445,6 +2088,44 @@ class NotificationDatabaseHelper private constructor(context: Context) :
         }
         return imported to skipped
     }
+
+    private fun callersMatch(
+        titleA: String?,
+        subA: String?,
+        titleB: String?,
+        subB: String?,
+        diffMs: Long,
+    ): Boolean {
+        val digitsA = listOfNotNull(titleA, subA).map(::extractComparablePhone).firstOrNull { it.isNotEmpty() }
+        val digitsB = listOfNotNull(titleB, subB).map(::extractComparablePhone).firstOrNull { it.isNotEmpty() }
+        if (digitsA != null && digitsB != null) {
+            return digitsA == digitsB || digitsA.endsWith(digitsB) || digitsB.endsWith(digitsA)
+        }
+        val normA = titleA?.trim()?.lowercase().orEmpty()
+        val normB = titleB?.trim()?.lowercase().orEmpty()
+        if (normA.isNotEmpty() && normB.isNotEmpty() && normA == normB) {
+            return true
+        }
+        if (diffMs <= 15_000L && (isGenericCallLabel(normB) || isGenericCallLabel(normA))) {
+            return true
+        }
+        return false
+    }
+
+    private fun extractComparablePhone(raw: String): String {
+        val digits = raw.filter { it.isDigit() }
+        if (digits.length < 7) return ""
+        return if (digits.length > 10) digits.takeLast(10) else digits
+    }
+
+    private fun isGenericCallLabel(lowerTitle: String): Boolean =
+        lowerTitle == "incoming call" ||
+            lowerTitle == "outgoing call" ||
+            lowerTitle == "missed call" ||
+            lowerTitle == "ongoing call" ||
+            lowerTitle == "call" ||
+            lowerTitle == "phone" ||
+            lowerTitle == "unknown caller"
 
     private fun writeNullableString(writer: JsonWriter, name: String, cursor: Cursor, index: Int) {
         if (cursor.isNull(index)) {
@@ -1476,6 +2157,8 @@ class NotificationDatabaseHelper private constructor(context: Context) :
             "isStarred" to (cursor.getInt(17) == 1),
             "isDeletedNotice" to (cursor.getInt(18) == 1),
             "deletedOriginalText" to cursor.getStringOrNull(19),
+            "imagePath" to cursor.getStringOrNull(20),
+            "actionUri" to cursor.getStringOrNull(21),
         )
     }
 
@@ -1484,7 +2167,7 @@ class NotificationDatabaseHelper private constructor(context: Context) :
 
     companion object {
         private const val DATABASE_NAME = "notistar.db"
-        private const val DATABASE_VERSION = 6
+        private const val DATABASE_VERSION = 8
         private const val TABLE_NOTIFICATIONS = "notifications"
         private const val TABLE_DELETED_CALL_KEYS = "deleted_call_keys"
         private const val TABLE_SCREEN_SESSIONS = "screen_sessions"
@@ -1515,6 +2198,8 @@ class NotificationDatabaseHelper private constructor(context: Context) :
         private const val COL_CONTENT_HASH = "content_hash"
         private const val COL_IS_DELETED_NOTICE = "is_deleted_notice"
         private const val COL_DELETED_ORIGINAL_TEXT = "deleted_original_text"
+        private const val COL_IMAGE_PATH = "image_path"
+        private const val COL_ACTION_URI = "action_uri"
 
         @Volatile
         private var instance: NotificationDatabaseHelper? = null
