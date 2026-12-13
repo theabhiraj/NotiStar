@@ -16,6 +16,9 @@ class NotificationTile extends StatelessWidget {
     required this.record,
     required this.onTap,
     required this.onToggleStar,
+    this.onMuteApp,
+    this.isAppMuted = false,
+    this.showSystemUiTag = false,
     this.onLongPress,
     this.highlightTerms = const [],
     this.margin,
@@ -25,6 +28,9 @@ class NotificationTile extends StatelessWidget {
   final NotificationRecord record;
   final VoidCallback onTap;
   final VoidCallback onToggleStar;
+  final VoidCallback? onMuteApp;
+  final bool isAppMuted;
+  final bool showSystemUiTag;
   final VoidCallback? onLongPress;
   final List<String> highlightTerms;
   final EdgeInsetsGeometry? margin;
@@ -189,6 +195,28 @@ class NotificationTile extends StatelessWidget {
                                   : ns.inkTertiary,
                             ),
                           ),
+                          if (onMuteApp != null) ...[
+                            const SizedBox(width: 2),
+                            IconButton(
+                              onPressed: onMuteApp,
+                              tooltip: isAppMuted
+                                  ? 'Unmute ${record.appName}'
+                                  : 'Mute ${record.appName}',
+                              padding: EdgeInsets.zero,
+                              constraints: const BoxConstraints(
+                                minWidth: 28,
+                                minHeight: 28,
+                              ),
+                              visualDensity: VisualDensity.compact,
+                              icon: Icon(
+                                isAppMuted
+                                    ? Icons.notifications_active_outlined
+                                    : Icons.notifications_off_outlined,
+                                size: 18,
+                                color: ns.inkTertiary,
+                              ),
+                            ),
+                          ],
                           if (statusBadge != null) ...[
                             const SizedBox(width: 4),
                             statusBadge,
@@ -445,6 +473,7 @@ class NotificationTile extends StatelessWidget {
       );
     }
     if (record.isSystemUi) {
+      if (!showSystemUiTag) return null;
       return _SmallTag(
         label: 'System UI',
         fg: ns.inkSecondary,

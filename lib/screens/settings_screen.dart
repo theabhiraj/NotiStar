@@ -10,6 +10,7 @@ import '../utils/search_matcher.dart';
 import '../widgets/app_icon_avatar.dart';
 import '../widgets/notification_copy_sheet.dart';
 import '../widgets/notification_tile.dart';
+import 'screen_time_data_screen.dart';
 import 'storage_manager_screen.dart';
 
 class SettingsScreen extends StatefulWidget {
@@ -223,7 +224,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
                             final summary = summaryByPkg[pkg];
                             final appName = summary?.appName ?? pkg;
                             final count = summary?.totalCount ?? 0;
+                            final isCaptureBlocked =
+                                _settings.blockedCapturePackages.contains(pkg);
                             return ListTile(
+                              contentPadding: const EdgeInsets.symmetric(
+                                horizontal: 4,
+                              ),
                               leading: AppIconAvatar(
                                 api: widget.api,
                                 packageName: pkg,
@@ -240,7 +246,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                 ),
                               ),
                               subtitle: Text(
-                                '$count hidden notifications',
+                                isCaptureBlocked
+                                    ? '$count hidden • Not saving new'
+                                    : '$count hidden notifications',
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: TextStyle(color: ns.inkSecondary),
@@ -249,22 +257,67 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                 Navigator.of(ctx).pop();
                                 _openMutedNotificationsSheet(pkg, appName);
                               },
-                              trailing: TextButton(
-                                onPressed: () async {
-                                  final updated =
-                                      await widget.api.updateSettings(
-                                    togglePackageName: pkg,
-                                    toggleIgnored: false,
-                                  );
-                                  if (!mounted) return;
-                                  setState(() => _settings = updated);
-                                  setSheetState(() {});
-                                  await Future.wait([
-                                    _reload(),
-                                    widget.onChanged(),
-                                  ]);
-                                },
-                                child: const Text('Unmute'),
+                              trailing: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Tooltip(
+                                    message: isCaptureBlocked
+                                        ? 'Resume saving notifications to database'
+                                        : 'Stop saving new notifications to database',
+                                    child: FilterChip(
+                                      visualDensity: VisualDensity.compact,
+                                      materialTapTargetSize:
+                                          MaterialTapTargetSize.shrinkWrap,
+                                      label: Text(
+                                        isCaptureBlocked
+                                            ? 'Stopped'
+                                            : "Don't save",
+                                        style: const TextStyle(fontSize: 11.5),
+                                      ),
+                                      selected: isCaptureBlocked,
+                                      onSelected: (blocked) async {
+                                        final updated =
+                                            await widget.api.updateSettings(
+                                          toggleBlockedPackageName: pkg,
+                                          toggleBlockedCapture: blocked,
+                                        );
+                                        if (!mounted) return;
+                                        setState(() => _settings = updated);
+                                        setSheetState(() {});
+                                        await Future.wait([
+                                          _reload(),
+                                          widget.onChanged(),
+                                        ]);
+                                      },
+                                    ),
+                                  ),
+                                  const SizedBox(width: 4),
+                                  TextButton(
+                                    style: TextButton.styleFrom(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 8,
+                                      ),
+                                      minimumSize: Size.zero,
+                                      tapTargetSize:
+                                          MaterialTapTargetSize.shrinkWrap,
+                                    ),
+                                    onPressed: () async {
+                                      final updated =
+                                          await widget.api.updateSettings(
+                                        togglePackageName: pkg,
+                                        toggleIgnored: false,
+                                      );
+                                      if (!mounted) return;
+                                      setState(() => _settings = updated);
+                                      setSheetState(() {});
+                                      await Future.wait([
+                                        _reload(),
+                                        widget.onChanged(),
+                                      ]);
+                                    },
+                                    child: const Text('Unmute'),
+                                  ),
+                                ],
                               ),
                             );
                           },
@@ -278,6 +331,201 @@ class _SettingsScreenState extends State<SettingsScreen> {
         );
       },
     );
+  }
+
+  Future<void> _openBlockedCaptureSheet() async {
+    final results = await Future.wait([
+      widget.api.getInstalledApps(),
+      widget.api.getAppSummaries(),
+    ]);
+    if (!mounted) return;
+    final installed = results[0] as List<ScreenTimeAppUsage>;
+    final summaries = results[1] as List<AppSummary>;
+
+    final appNames = <String, String>{};
+    for (final app in installed) {
+      appNames[app.packageName] =
+          app.appName.isNotEmpty ? app.appName : app.packageName;
+    }
+    for (final summary in summaries) {
+      appNames.putIfAbsent(
+        summary.packageName,
+        () => summary.appName.isNotEmpty ? summary.appName : summary.packageName,
+      );
+    }
+    for (final pkg in _settings.blockedCapturePackages) {
+      appNames.putIfAbsent(pkg, () => pkg);
+    }
+    for (final pkg in _settings.ignoredPackages) {
+      appNames.putIfAbsent(pkg, () => pkg);
+    }
+
+    var searchQuery = '';
+    final searchController = TextEditingController();
+
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (ctx) {
+        return StatefulBuilder(
+          builder: (ctx, setSheetState) {
+            final ns = ctx.nsColors;
+            final blocked = _settings.blockedCapturePackages;
+            final query = searchQuery.trim().toLowerCase();
+            final entries = appNames.entries.where((e) {
+              if (query.isEmpty) return true;
+              return e.value.toLowerCase().contains(query) ||
+                  e.key.toLowerCase().contains(query);
+            }).toList()
+              ..sort((a, b) {
+                final aBlocked = blocked.contains(a.key);
+                final bBlocked = blocked.contains(b.key);
+                if (aBlocked != bBlocked) return aBlocked ? -1 : 1;
+                return a.value.toLowerCase().compareTo(b.value.toLowerCase());
+              });
+
+            return SafeArea(
+              child: ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxHeight: MediaQuery.sizeOf(ctx).height * 0.85,
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 12, 16, 20),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Center(
+                        child: Container(
+                          width: 36,
+                          height: 4,
+                          decoration: BoxDecoration(
+                            color: ns.borderHighlight,
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 14),
+                      Text(
+                        'Stop Capturing Apps',
+                        style: TextStyle(
+                          fontSize: 16.5,
+                          fontWeight: FontWeight.w700,
+                          color: ns.inkPrimary,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        'Selected apps are skipped completely so new notifications are never saved to your database.',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          color: ns.inkSecondary,
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      TextField(
+                        controller: searchController,
+                        onChanged: (v) => setSheetState(() => searchQuery = v),
+                        decoration: InputDecoration(
+                          hintText: 'Search apps or packages...',
+                          prefixIcon: const Icon(Icons.search_rounded, size: 20),
+                          suffixIcon: searchQuery.isEmpty
+                              ? null
+                              : IconButton(
+                                  icon: const Icon(Icons.close_rounded, size: 18),
+                                  onPressed: () {
+                                    searchController.clear();
+                                    setSheetState(() => searchQuery = '');
+                                  },
+                                ),
+                          isDense: true,
+                          filled: true,
+                          fillColor: ns.surfaceInput,
+                          border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(12),
+                            borderSide: BorderSide.none,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      if (entries.isEmpty)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 24),
+                          child: Center(
+                            child: Text(
+                              'No matching apps found.',
+                              style: TextStyle(color: ns.inkSecondary),
+                            ),
+                          ),
+                        )
+                      else
+                        Flexible(
+                          child: ListView.builder(
+                            shrinkWrap: true,
+                            itemCount: entries.length,
+                            itemBuilder: (ctx, idx) {
+                              final entry = entries[idx];
+                              final pkg = entry.key;
+                              final appName = entry.value;
+                              final isBlocked = blocked.contains(pkg);
+                              return SwitchListTile(
+                                contentPadding: const EdgeInsets.symmetric(
+                                  horizontal: 4,
+                                ),
+                                secondary: AppIconAvatar(
+                                  api: widget.api,
+                                  packageName: pkg,
+                                  appName: appName,
+                                  size: 36,
+                                ),
+                                title: Text(
+                                  appName,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontWeight: FontWeight.w600,
+                                    color: ns.inkPrimary,
+                                  ),
+                                ),
+                                subtitle: Text(
+                                  pkg,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    color: ns.inkSecondary,
+                                  ),
+                                ),
+                                value: isBlocked,
+                                onChanged: (val) async {
+                                  final updated =
+                                      await widget.api.updateSettings(
+                                    toggleBlockedPackageName: pkg,
+                                    toggleBlockedCapture: val,
+                                  );
+                                  if (!mounted) return;
+                                  setState(() => _settings = updated);
+                                  setSheetState(() {});
+                                  await Future.wait([
+                                    _reload(),
+                                    widget.onChanged(),
+                                  ]);
+                                },
+                              );
+                            },
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+            );
+          },
+        );
+      },
+    );
+    searchController.dispose();
   }
 
   Future<void> _openMutedNotificationsSheet(
@@ -302,17 +550,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<void> _openDefaultFeedFilterSheet() async {
-    const options = <({String key, String label, String subtitle})>[
+    final options = <({String key, String label, String subtitle})>[
       (
         key: 'all',
         label: 'All',
         subtitle: 'Show all captured notifications including ongoing alerts',
       ),
-      (
-        key: 'no_ongoing',
-        label: 'No ongoing',
-        subtitle: 'Hide background ongoing alerts while keeping calls',
-      ),
+      if (_settings.showNoOngoingFilter)
+        (
+          key: 'no_ongoing',
+          label: 'No ongoing',
+          subtitle: 'Hide background ongoing alerts while keeping calls',
+        ),
       (
         key: 'apps',
         label: 'Apps',
@@ -649,61 +898,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 16),
                   child: _CardSectionHeader(
-                    icon: Icons.settings_rounded,
-                    title: 'BACKGROUND & CAPTURE',
-                    color: ns.inkSecondary,
-                  ),
-                ),
-                const SizedBox(height: 4),
-                SwitchListTile(
-                  title: const Text('Capture incoming notifications'),
-                  subtitle: const Text('Master switch for background archiving'),
-                  value: _settings.captureEnabled,
-                  onChanged: (val) async {
-                    final updated =
-                        await widget.api.updateSettings(captureEnabled: val);
-                    if (mounted) setState(() => _settings = updated);
-                    await widget.onChanged();
-                  },
-                ),
-                // Temporarily disabled while keep-alive foreground notification is paused;
-                // uncomment below (and in NotistarKeepAliveService.kt) if needed in future:
-                // Divider(height: 1, indent: 16, endIndent: 16, color: ns.borderHairline),
-                // SwitchListTile(
-                //   title: const Text('Keep-alive foreground service'),
-                //   subtitle: Text(
-                //     _status.keepAliveRunning
-                //         ? 'Running silent notification so OEMs do not kill NotiStar'
-                //         : 'Shows a silent persistent notification so OEMs do not kill NotiStar',
-                //   ),
-                //   value: _settings.keepAliveEnabled,
-                //   onChanged: (val) async {
-                //     final updated =
-                //         await widget.api.updateSettings(keepAliveEnabled: val);
-                //     final status = await widget.api.getStatus();
-                //     if (mounted) {
-                //       setState(() {
-                //         _settings = updated;
-                //         _status = status;
-                //       });
-                //     }
-                //     await widget.onChanged();
-                //   },
-                // ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 12),
-          buildCard(
-            padding: const EdgeInsets.only(top: 14, bottom: 4),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 16),
-                  child: _CardSectionHeader(
-                    icon: Icons.grid_view_rounded,
-                    title: 'APPS & LOCAL BACKUP',
+                    icon: Icons.tune_rounded,
+                    title: 'FEED & QUICK FILTERS',
                     color: ns.inkSecondary,
                   ),
                 ),
@@ -757,6 +953,70 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   onTap: _openDefaultFeedFilterSheet,
                 ),
                 Divider(height: 1, indent: 16, endIndent: 16, color: ns.borderHairline),
+                SwitchListTile(
+                  title: const Text("Show 'No ongoing' filter"),
+                  subtitle: const Text(
+                    'Add a quick chip to hide background ongoing alerts',
+                  ),
+                  value: _settings.showNoOngoingFilter,
+                  onChanged: (val) async {
+                    final nextDefault = (!val &&
+                            _settings.defaultFeedFilter == 'no_ongoing')
+                        ? 'all'
+                        : null;
+                    final updated = await widget.api.updateSettings(
+                      showNoOngoingFilter: val,
+                      defaultFeedFilter: nextDefault,
+                    );
+                    if (mounted) setState(() => _settings = updated);
+                    await widget.onChanged();
+                  },
+                ),
+                Divider(height: 1, indent: 16, endIndent: 16, color: ns.borderHairline),
+                SwitchListTile(
+                  title: const Text("Show 'System UI' tag"),
+                  subtitle: const Text(
+                    'Show the System UI badge on Android system cards',
+                  ),
+                  value: _settings.showSystemUiTag,
+                  onChanged: (val) async {
+                    final updated = await widget.api.updateSettings(
+                      showSystemUiTag: val,
+                    );
+                    if (mounted) setState(() => _settings = updated);
+                    await widget.onChanged();
+                  },
+                ),
+                // Capture incoming notifications stays enabled by default;
+                // uncomment below along with Keep-alive if manual toggling is needed later:
+                // SwitchListTile(
+                //   title: const Text('Capture incoming notifications'),
+                //   subtitle: const Text('Master switch for background archiving'),
+                //   value: _settings.captureEnabled,
+                //   onChanged: (val) async { ... },
+                // ),
+                // SwitchListTile(
+                //   title: const Text('Keep-alive foreground service'),
+                //   ...
+                // ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 12),
+          buildCard(
+            padding: const EdgeInsets.only(top: 14, bottom: 4),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                  child: _CardSectionHeader(
+                    icon: Icons.grid_view_rounded,
+                    title: 'APPS & LOCAL BACKUP',
+                    color: ns.inkSecondary,
+                  ),
+                ),
+                const SizedBox(height: 4),
                 ListTile(
                   title:
                       Text('Muted apps (${_settings.ignoredPackages.length})'),
@@ -767,6 +1027,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ),
                   trailing: Icon(Icons.chevron_right_rounded, color: ns.inkSecondary),
                   onTap: _openMutedAppsSheet,
+                ),
+                Divider(height: 1, indent: 16, endIndent: 16, color: ns.borderHairline),
+                ListTile(
+                  title: Text(
+                    'Stop capturing apps (${_settings.blockedCapturePackages.length})',
+                  ),
+                  subtitle: Text(
+                    _settings.blockedCapturePackages.isEmpty
+                        ? 'All apps saved to database'
+                        : 'Selected apps are not saved to database',
+                  ),
+                  trailing: Icon(Icons.chevron_right_rounded, color: ns.inkSecondary),
+                  onTap: _openBlockedCaptureSheet,
                 ),
                 Divider(height: 1, indent: 16, endIndent: 16, color: ns.borderHairline),
                 ListTile(
@@ -785,6 +1058,26 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ),
                   trailing: Icon(Icons.upload_rounded, color: ns.inkSecondary),
                   onTap: _handleImportJson,
+                ),
+                Divider(height: 1, indent: 16, endIndent: 16, color: ns.borderHairline),
+                ListTile(
+                  title: const Text('Manage screen time data'),
+                  subtitle: const Text(
+                    'Delete Screen Time history by app, date, or all',
+                  ),
+                  trailing: Icon(Icons.chevron_right_rounded, color: ns.inkSecondary),
+                  onTap: () async {
+                    await Navigator.of(context).push<void>(
+                      MaterialPageRoute<void>(
+                        builder: (_) => ScreenTimeDataScreen(
+                          api: widget.api,
+                          onChanged: () async {
+                            await Future.wait([_reload(), widget.onChanged()]);
+                          },
+                        ),
+                      ),
+                    );
+                  },
                 ),
               ],
             ),

@@ -1,11 +1,13 @@
 package com.abhiraj.notistar
 
 import android.app.Notification
+import android.app.Person
 import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
+import android.graphics.ImageDecoder
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.Icon
@@ -45,7 +47,55 @@ object NotificationImageHelper {
         title: String?,
         text: String?,
     ): ExtractedMedia? {
-        // 1. Rich BigPicture notifications (Google Photos, shopping, news, WhatsApp expanded photos)
+        val hasMessagingStyle = hasMessagingStyleExtras(extras)
+        val allowFallback = !hasMessagingStyle || isMediaOrStickerText("${title.orEmpty()} ${text.orEmpty()}")
+        val avatarHashes = if (hasMessagingStyle) {
+            extractPersonAvatarHashes(context, extras)
+        } else {
+            emptySet()
+        }
+        return extractMediaForMessage(
+            context = context,
+            sbn = sbn,
+            notification = notification,
+            extras = extras,
+            title = title,
+            text = text,
+            messageUri = null,
+            messageMimeType = null,
+            allowMessagingFallback = allowFallback,
+            hasMessagingStyle = hasMessagingStyle,
+            avatarHashes = avatarHashes,
+        )
+    }
+
+    fun extractMediaForMessage(
+        context: Context,
+        sbn: StatusBarNotification,
+        notification: Notification,
+        extras: Bundle,
+        title: String?,
+        text: String?,
+        messageUri: Uri?,
+        messageMimeType: String?,
+        allowMessagingFallback: Boolean,
+        hasMessagingStyle: Boolean,
+        avatarHashes: Set<String> = emptySet(),
+    ): ExtractedMedia? {
+        // 1. Explicit per-message Media URI (auto-downloaded WhatsApp/Telegram photos & WebP stickers)
+        if (messageUri != null) {
+            val mime = messageMimeType?.lowercase()?.takeIf { it.isNotBlank() }
+                ?: runCatching { context.contentResolver.getType(messageUri)?.lowercase() }.getOrNull().orEmpty()
+            if (mime.isEmpty() || mime.startsWith("image/")) {
+                decodeUriToWebp(context, messageUri)?.let { return it }
+            }
+        }
+
+        if (!allowMessagingFallback) {
+            return null
+        }
+
+        // 2. Rich BigPicture notifications (Google Photos, shopping, news, expanded photos/stickers)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val picIcon = getParcelableCompat(extras, Notification.EXTRA_PICTURE_ICON, Icon::class.java)
             if (picIcon != null) {
@@ -59,36 +109,106 @@ object NotificationImageHelper {
             encodeBitmap(bigPicture)?.let { return it }
         }
 
-        // 2. MessagingStyle media URI attachments (WhatsApp/Telegram/Messages auto-downloaded photos & stickers)
-        extractMessagingMediaBytes(context, extras)?.let { return it }
+        // 3. Single non-MessagingStyle or standalone MessagingStyle URI fallback
+        if (!hasMessagingStyle) {
+            extractMessagingMediaBytes(context, extras)?.let { return it }
+        }
 
-        // 3. Expanded large icon (used by some rich notifications)
+        // 4. Expanded large icon (used by some rich notifications & stickers)
         val largeIconBig = getParcelableCompat(extras, Notification.EXTRA_LARGE_ICON_BIG, Icon::class.java)
             ?: getParcelableCompat(extras, Notification.EXTRA_LARGE_ICON_BIG, Bitmap::class.java)
         when (largeIconBig) {
-            is Icon -> encodeIcon(context, largeIconBig)?.let { return it }
-            is Bitmap -> if (!largeIconBig.isRecycled) encodeBitmap(largeIconBig)?.let { return it }
+            is Icon -> encodeIcon(context, largeIconBig)?.let {
+                if (!avatarHashes.contains(it.sha256)) return it
+            }
+            is Bitmap -> if (!largeIconBig.isRecycled) {
+                encodeBitmap(largeIconBig)?.let {
+                    if (!avatarHashes.contains(it.sha256)) return it
+                }
+            }
         }
 
-        // 4. Media / sticker / Google Photos fallback to notification largeIcon when body describes media
+        // 5. Fallback to notification largeIcon:
+        //    - Google Photos always uses rich thumbnail in largeIcon.
+        //    - Non-MessagingStyle notifications can use largeIcon for media hints.
+        //    - In MessagingStyle chat apps (e.g. WhatsApp), ONLY use largeIcon for explicit stickers
+        //      when the icon isn't the sender's contact profile avatar (never for "📷 Photo" when auto-download is off).
         val pkg = sbn.packageName?.lowercase().orEmpty()
         val combined = "${title.orEmpty()} ${text.orEmpty()}".lowercase()
-        val mediaHint = pkg == "com.google.android.apps.photos" ||
-            combined.contains("sticker") ||
+        val isStickerText = combined.contains("sticker")
+        val isGeneralMediaHint = pkg == "com.google.android.apps.photos" ||
+            isStickerText ||
             combined.contains("gif") ||
             combined.contains("📷") ||
             combined.contains("🖼") ||
             combined.contains("sent a photo") ||
             combined.contains("sent an image") ||
             combined.contains("shared a photo")
-        if (mediaHint && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+
+        val allowLargeIcon = pkg == "com.google.android.apps.photos" ||
+            (!hasMessagingStyle && isGeneralMediaHint) ||
+            (hasMessagingStyle && isStickerText)
+
+        if (allowLargeIcon && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             val largeIcon = notification.getLargeIcon()
             if (largeIcon != null) {
-                encodeIcon(context, largeIcon)?.let { return it }
+                encodeIcon(context, largeIcon)?.let { encoded ->
+                    if (!avatarHashes.contains(encoded.sha256)) {
+                        return encoded
+                    }
+                }
             }
         }
 
         return null
+    }
+
+    fun extractPersonAvatarHashes(context: Context, extras: Bundle): Set<String> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return emptySet()
+        val hashes = LinkedHashSet<String>()
+        val parcelables: Array<Parcelable>? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            extras.getParcelableArray(Notification.EXTRA_MESSAGES, Parcelable::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            extras.getParcelableArray(Notification.EXTRA_MESSAGES)
+        }
+        if (!parcelables.isNullOrEmpty()) {
+            for (item in parcelables) {
+                val bundle = item as? Bundle ?: continue
+                val person = getParcelableCompat(bundle, "sender_person", Person::class.java) ?: continue
+                val icon = person.icon ?: continue
+                encodeIcon(context, icon)?.let { hashes.add(it.sha256) }
+            }
+        }
+        val people: ArrayList<Person>? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            extras.getParcelableArrayList(Notification.EXTRA_PEOPLE_LIST, Person::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            extras.getParcelableArrayList(Notification.EXTRA_PEOPLE_LIST)
+        }
+        if (!people.isNullOrEmpty()) {
+            for (person in people) {
+                val icon = person.icon ?: continue
+                encodeIcon(context, icon)?.let { hashes.add(it.sha256) }
+            }
+        }
+        return hashes
+    }
+
+    private fun hasMessagingStyleExtras(extras: Bundle): Boolean {
+        val template = extras.getString("android.template").orEmpty()
+        if (template.contains("MessagingStyle", ignoreCase = true)) return true
+        return extras.containsKey(Notification.EXTRA_MESSAGES)
+    }
+
+    private fun isMediaOrStickerText(combinedText: String): Boolean {
+        val lower = combinedText.lowercase()
+        return lower.contains("sticker") ||
+            lower.contains("gif") ||
+            lower.contains("📷") ||
+            lower.contains("🖼") ||
+            lower.contains("photo") ||
+            lower.contains("image")
     }
 
     fun persistImageBytes(context: Context, media: ExtractedMedia): String? {
@@ -246,6 +366,30 @@ object NotificationImageHelper {
     }
 
     private fun decodeUriToWebp(context: Context, uri: Uri): ExtractedMedia? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            try {
+                val source = ImageDecoder.createSource(context.contentResolver, uri)
+                val bitmap = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                    decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                    val w = info.size.width
+                    val h = info.size.height
+                    if (w > MAX_DIM_PX || h > MAX_DIM_PX) {
+                        val ratio = minOf(MAX_DIM_PX.toFloat() / w, MAX_DIM_PX.toFloat() / h)
+                        decoder.setTargetSize(
+                            (w * ratio).toInt().coerceAtLeast(1),
+                            (h * ratio).toInt().coerceAtLeast(1),
+                        )
+                    }
+                }
+                return try {
+                    encodeBitmap(bitmap)
+                } finally {
+                    if (!bitmap.isRecycled) bitmap.recycle()
+                }
+            } catch (_: Exception) {
+                // Fall back to BitmapFactory below
+            }
+        }
         return try {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             context.contentResolver.openInputStream(uri)?.use { input ->

@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.database.ContentObserver
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -147,6 +148,11 @@ class NotistarListenerService : NotificationListenerService() {
         val ctx = applicationContext
         val pkg = canonicalizePackage(ctx, rawPkg)
         if (!NotistarPrefs.isCaptureEnabled(ctx)) return
+        if (NotistarPrefs.isCaptureBlockedForPackage(ctx, pkg) ||
+            NotistarPrefs.isCaptureBlockedForPackage(ctx, rawPkg)
+        ) {
+            return
+        }
 
         val notification = sbn.notification ?: return
         val contentIntent = notification.contentIntent
@@ -159,16 +165,8 @@ class NotistarListenerService : NotificationListenerService() {
         if (isGroupSummary) return
 
         val extras = notification.extras ?: Bundle.EMPTY
-        if (isOngoing) {
-            val maxProgress = extras.getInt(Notification.EXTRA_PROGRESS_MAX, 0)
-            val progress = extras.getInt(Notification.EXTRA_PROGRESS, 0)
-            val indeterminate = extras.getBoolean(Notification.EXTRA_PROGRESS_INDETERMINATE, false)
-            if (maxProgress > 0 && !indeterminate && progress in 1 until maxProgress) {
-                return
-            }
-        }
         val callPersonName = extractCallPersonName(extras)
-        val title = firstNonBlank(
+        val rawTitle = firstNonBlank(
             extras.getCharSequence(Notification.EXTRA_TITLE_BIG)?.toString(),
             extras.getCharSequence(Notification.EXTRA_TITLE)?.toString(),
             callPersonName,
@@ -178,17 +176,200 @@ class NotistarListenerService : NotificationListenerService() {
             extras.getCharSequence(Notification.EXTRA_TEXT)?.toString(),
             ticker,
         )
-        val bigText = extractExpandedText(extras)
         val subText = extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString()?.trim()?.takeIf { it.isNotEmpty() }
         val summaryText = extras.getCharSequence(Notification.EXTRA_SUMMARY_TEXT)?.toString()?.trim()?.takeIf { it.isNotEmpty() }
         val conversationTitle = extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE)?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+        val isGroupConversation = extras.getBoolean(Notification.EXTRA_IS_GROUP_CONVERSATION, false)
+        val messagingEntries = extractMessagingEntries(
+            extras = extras,
+            rawTitle = rawTitle,
+            conversationTitle = conversationTitle,
+            isGroupConversation = isGroupConversation,
+        )
+        val hasMessagingStyle = messagingEntries.isNotEmpty() ||
+            extras.getString("android.template").orEmpty().contains("MessagingStyle", ignoreCase = true)
+        val bigText = if (messagingEntries.isNotEmpty()) {
+            messagingEntries.joinToString("\n") { it.formattedBody }
+        } else {
+            extractExpandedText(extras)
+        }
+        val title = normalizeTitle(
+            rawTitle = rawTitle,
+            appNameHint = pkg,
+            conversationTitle = conversationTitle,
+            isGroupConversation = isGroupConversation,
+            messagingEntries = messagingEntries,
+        )
 
         val category = notification.category
         val showChronometer = extras.getBoolean(Notification.EXTRA_SHOW_CHRONOMETER, false)
-        val isCallLike = isCallLikeNotification(pkg, notification, extras, title, rawText, bigText, showChronometer)
+        val isCallLike = isCallLikeNotification(pkg, notification, extras, title, rawText, bigText, showChronometer, hasMessagingStyle)
         val effectiveCategory = if (isCallLike) Notification.CATEGORY_CALL else category
         val isCall = effectiveCategory == Notification.CATEGORY_CALL
+
+        if (isOngoing && !isCallLike) {
+            val maxProgress = extras.getInt(Notification.EXTRA_PROGRESS_MAX, 0)
+            val progress = extras.getInt(Notification.EXTRA_PROGRESS, 0)
+            val indeterminate = extras.getBoolean(Notification.EXTRA_PROGRESS_INDETERMINATE, false)
+            if (maxProgress > 0 && !indeterminate && progress in 1 until maxProgress) {
+                return
+            }
+            if (category == Notification.CATEGORY_PROGRESS ||
+                isTransientOngoingSyncNoise(pkg, title, rawText, bigText)
+            ) {
+                return
+            }
+        }
+
         val text = rawText ?: if (isCall) subText ?: "Call" else null
+        val notificationKey = sbn.key
+        val channelId = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) notification.channelId else null
+        val rawPostedAt = sbn.postTime.takeIf { it > 0 } ?: System.currentTimeMillis()
+        val nowCapturedAt = System.currentTimeMillis()
+        val dedupWindowMs = NotistarPrefs.getDedupWindowMs(ctx)
+
+        // Dedicated MessagingStyle multi-message / sticker / auto-downloaded media path
+        if (hasMessagingStyle && messagingEntries.isNotEmpty() && !isCall && !notificationKey.isNullOrEmpty()) {
+            val avatarHashes = NotificationImageHelper.extractPersonAvatarHashes(ctx, extras)
+            val mediaByLocalIndex = HashMap<Int, NotificationImageHelper.ExtractedMedia>()
+            for (idx in messagingEntries.indices) {
+                val entry = messagingEntries[idx]
+                if (entry.isSelf) continue
+                val allowFallback = (idx == messagingEntries.lastIndex) &&
+                    (isMediaOrStickerPhrase(entry.text) || messagingEntries.size == 1)
+                val uriKey = entry.uri?.toString().orEmpty()
+                val cacheKey = "$notificationKey|${entry.signature}|$uriKey"
+                if (entry.uri != null && !uriKey.isEmpty() && processedMediaKeys.contains(cacheKey)) {
+                    continue
+                }
+                val extracted = NotificationImageHelper.extractMediaForMessage(
+                    context = ctx,
+                    sbn = sbn,
+                    notification = notification,
+                    extras = extras,
+                    title = title,
+                    text = entry.formattedBody,
+                    messageUri = entry.uri,
+                    messageMimeType = entry.mimeType,
+                    allowMessagingFallback = allowFallback,
+                    hasMessagingStyle = true,
+                    avatarHashes = avatarHashes,
+                )
+                if (extracted != null) {
+                    mediaByLocalIndex[entry.localIndex] = extracted
+                    if (uriKey.isNotEmpty()) {
+                        processedMediaKeys.add(cacheKey)
+                    }
+                }
+            }
+
+            submitDbTask {
+                try {
+                    val dbHelper = NotificationDatabaseHelper.getInstance(ctx)
+                    val appName = resolveAppName(pkg)
+                    val inputs = messagingEntries.map { entry ->
+                        NotificationDatabaseHelper.ThreadMessageInput(
+                            signature = entry.signature,
+                            sender = entry.sender,
+                            text = entry.text,
+                            formattedBody = entry.formattedBody,
+                            timeMs = entry.timeMs,
+                            isSelf = entry.isSelf,
+                            hasMediaHint = mediaByLocalIndex.containsKey(entry.localIndex),
+                            localIndex = entry.localIndex,
+                        )
+                    }
+                    val plan = dbHelper.planMessagingThreadDelta(
+                        notificationKey = notificationKey,
+                        packageName = pkg,
+                        currInputs = inputs,
+                    )
+                    val patchedRowIds = HashSet<Long>()
+                    for (patchCandidate in plan.mediaPatchCandidates) {
+                        val media = mediaByLocalIndex[patchCandidate.input.localIndex] ?: continue
+                        val savedPath = NotificationImageHelper.persistImageBytes(ctx, media) ?: continue
+                        val updatedRow = dbHelper.patchNotificationImage(
+                            rowId = patchCandidate.targetRowId,
+                            imagePath = savedPath,
+                            contentHash = sha256("$pkg|${title.orEmpty()}|${patchCandidate.input.formattedBody}|${patchCandidate.input.timeMs}|${media.sha256}"),
+                        )
+                        if (updatedRow != null) {
+                            patchedRowIds.add(patchCandidate.targetRowId)
+                            NotistarEventBus.emitNotificationUpdated(updatedRow)
+                        }
+                    }
+
+                    val insertedRowInfo = HashMap<Int, Pair<Long, Boolean>>()
+                    for (newItem in plan.newEntries) {
+                        val input = newItem.input
+                        if (input.isSelf) continue
+                        val msgBody = input.formattedBody
+                        val msgPostedAt = input.timeMs.takeIf { it > 1_500_000_000_000L } ?: rawPostedAt
+                        val msgCapturedAt = if (fromInitialSync && msgPostedAt in 1L until nowCapturedAt) {
+                            msgPostedAt
+                        } else {
+                            nowCapturedAt
+                        }
+                        val entryMedia = mediaByLocalIndex[input.localIndex]
+                        val hashInput = "$pkg|${title.orEmpty()}|$msgBody|${input.timeMs}|${entryMedia?.sha256.orEmpty()}"
+                        val contentHash = sha256(hashInput)
+                        val entryActionUri = extractActionUri(title, msgBody, subText)
+
+                        val inserted = dbHelper.insertNotificationIfNotDuplicate(
+                            notificationKey = notificationKey,
+                            packageName = pkg,
+                            appName = appName,
+                            title = title,
+                            text = msgBody,
+                            bigText = msgBody,
+                            subText = subText,
+                            summaryText = summaryText,
+                            conversationTitle = conversationTitle,
+                            category = effectiveCategory,
+                            channelId = channelId,
+                            postedAt = msgPostedAt,
+                            capturedAt = msgCapturedAt,
+                            isOngoing = isOngoing,
+                            isGroupSummary = isGroupSummary,
+                            contentHash = contentHash,
+                            dedupWindowMs = dedupWindowMs,
+                            imagePathProvider = if (entryMedia != null) {
+                                { NotificationImageHelper.persistImageBytes(ctx, entryMedia) }
+                            } else {
+                                null
+                            },
+                            isInitialSync = fromInitialSync,
+                            actionUri = entryActionUri,
+                            preRecoveredDeletedText = newItem.replacedOriginalText,
+                            preRecoveredImagePath = newItem.replacedOriginalImagePath,
+                            onExistingUpdated = { updatedRow ->
+                                NotistarEventBus.emitNotificationUpdated(updatedRow)
+                            },
+                        )
+                        if (inserted != null) {
+                            val rowId = (inserted["id"] as? Number)?.toLong() ?: 0L
+                            val hasImg = (inserted["imagePath"] as? String)?.isNotBlank() == true
+                            if (rowId > 0L) {
+                                insertedRowInfo[input.localIndex] = rowId to hasImg
+                            }
+                            NotistarEventBus.emitNotificationAdded(inserted)
+                        }
+                    }
+
+                    dbHelper.commitMessagingThreadSnapshot(
+                        notificationKey = notificationKey,
+                        currInputs = inputs,
+                        insertedRowInfo = insertedRowInfo,
+                        patchedRowIds = patchedRowIds,
+                        nowMs = nowCapturedAt,
+                    )
+                } catch (_: Exception) {
+                    // Keep listener resilient against malformed MessagingStyle payloads
+                }
+            }
+            return
+        }
+
         val extractedMedia = if (!isOngoing || isCallLike) {
             NotificationImageHelper.extractNotificationImage(
                 context = ctx,
@@ -206,10 +387,6 @@ class NotistarListenerService : NotificationListenerService() {
             return
         }
 
-        val notificationKey = sbn.key
-        val channelId = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) notification.channelId else null
-        val rawPostedAt = sbn.postTime.takeIf { it > 0 } ?: System.currentTimeMillis()
-        val nowCapturedAt = System.currentTimeMillis()
         val notifWhen = notification.`when`
         val useChronometerWhen = isCall &&
             isOngoing &&
@@ -223,7 +400,6 @@ class NotistarListenerService : NotificationListenerService() {
             fromInitialSync && rawPostedAt in 1L until nowCapturedAt -> rawPostedAt
             else -> nowCapturedAt
         }
-        val dedupWindowMs = NotistarPrefs.getDedupWindowMs(ctx)
         val actionUri = extractActionUri(title, text, bigText, subText)
         val endedPhrase = isCall && !isOngoing && isCallEndedPhrase(title, text, bigText)
 
@@ -297,6 +473,9 @@ class NotistarListenerService : NotificationListenerService() {
                     },
                     isInitialSync = fromInitialSync,
                     actionUri = actionUri,
+                    onExistingUpdated = { updatedRow ->
+                        NotistarEventBus.emitNotificationUpdated(updatedRow)
+                    },
                 )
 
                 if (inserted != null) {
@@ -313,6 +492,15 @@ class NotistarListenerService : NotificationListenerService() {
         val pkg = sbn.packageName ?: return
         if (pkg == applicationContext.packageName) return
 
+        synchronized(processedMediaKeys) {
+            val prefix = "$key|"
+            val iter = processedMediaKeys.iterator()
+            while (iter.hasNext()) {
+                if (iter.next().startsWith(prefix)) {
+                    iter.remove()
+                }
+            }
+        }
         val removedAt = System.currentTimeMillis()
         val ctx = applicationContext
         submitDbTask {
@@ -343,6 +531,174 @@ class NotistarListenerService : NotificationListenerService() {
             extras.getParcelable("android.callPerson")
         }
         return person?.name?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+    }
+
+    private data class MessagingEntry(
+        val localIndex: Int,
+        val sender: String?,
+        val text: String,
+        val formattedBody: String,
+        val timeMs: Long,
+        val mimeType: String?,
+        val uri: Uri?,
+        val isSelf: Boolean,
+        val signature: String,
+    )
+
+    @Suppress("DEPRECATION")
+    private fun extractMessagingEntries(
+        extras: Bundle,
+        rawTitle: String?,
+        conversationTitle: String?,
+        isGroupConversation: Boolean,
+    ): List<MessagingEntry> {
+        val parcelables: Array<Parcelable>? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            extras.getParcelableArray(Notification.EXTRA_MESSAGES, Parcelable::class.java)
+        } else {
+            extras.getParcelableArray(Notification.EXTRA_MESSAGES)
+        }
+        if (parcelables.isNullOrEmpty()) return emptyList()
+
+        val selfDisplayName = extras.getCharSequence(Notification.EXTRA_SELF_DISPLAY_NAME)?.toString()?.trim()
+        val selfPerson = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                extras.getParcelable(Notification.EXTRA_MESSAGING_PERSON, android.app.Person::class.java)
+            } else {
+                extras.getParcelable(Notification.EXTRA_MESSAGING_PERSON)
+            }
+        } else {
+            null
+        }
+        val selfPersonName = selfPerson?.name?.toString()?.trim()
+        val selfPersonKey = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) selfPerson?.key?.trim() else null
+
+        val cleanTitle = stripMessageCountSuffix(conversationTitle ?: rawTitle).orEmpty()
+        val entries = ArrayList<MessagingEntry>(parcelables.size)
+
+        for (i in parcelables.indices) {
+            val bundle = parcelables[i] as? Bundle ?: continue
+            val mimeType = bundle.getString("type")?.trim()?.takeIf { it.isNotEmpty() }
+            val uri: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                bundle.getParcelable("uri", Uri::class.java)
+            } else {
+                bundle.getParcelable("uri")
+            }
+            val rawMsgText = bundle.getCharSequence("text")?.toString()?.trim()
+            val msgText = when {
+                !rawMsgText.isNullOrEmpty() -> rawMsgText
+                uri != null -> if (mimeType?.contains("webp", ignoreCase = true) == true) "Sticker" else "📷 Photo"
+                else -> continue
+            }
+
+            var sender = bundle.getCharSequence("sender")?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+            var senderPersonKey: String? = null
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val person = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    bundle.getParcelable("sender_person", android.app.Person::class.java)
+                } else {
+                    bundle.getParcelable("sender_person")
+                }
+                if (person != null) {
+                    if (sender.isNullOrEmpty()) {
+                        sender = person.name?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+                    }
+                    senderPersonKey = person.key?.trim()?.takeIf { it.isNotEmpty() }
+                }
+            }
+
+            val isSelf = (selfPersonKey != null && senderPersonKey != null && selfPersonKey == senderPersonKey) ||
+                (!selfPersonName.isNullOrEmpty() && sender != null && sender.equals(selfPersonName, ignoreCase = true)) ||
+                (!selfDisplayName.isNullOrEmpty() && sender != null && sender.equals(selfDisplayName, ignoreCase = true)) ||
+                (sender != null && sender.equals("You", ignoreCase = true))
+
+            val timeMs = bundle.getLong("time", 0L).let { if (it > 1_500_000_000_000L) it else 0L }
+            val showSenderPrefix = sender != null && (
+                isGroupConversation ||
+                    !conversationTitle.isNullOrEmpty() ||
+                    (cleanTitle.isNotEmpty() && !sender.equals(cleanTitle, ignoreCase = true))
+                )
+            val formattedBody = if (showSenderPrefix) "$sender: $msgText" else msgText
+            val signature = "$timeMs|${sender.orEmpty()}|$msgText"
+
+            entries.add(
+                MessagingEntry(
+                    localIndex = i,
+                    sender = sender,
+                    text = msgText,
+                    formattedBody = formattedBody,
+                    timeMs = timeMs,
+                    mimeType = mimeType,
+                    uri = uri,
+                    isSelf = isSelf,
+                    signature = signature,
+                )
+            )
+        }
+        return entries
+    }
+
+    private fun stripMessageCountSuffix(raw: String?): String? {
+        val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val cleaned = trimmed.replace(Regex("""\s*\(\d+\s+(?:new\s+)?messages?\)$""", RegexOption.IGNORE_CASE), "").trim()
+        return cleaned.ifEmpty { trimmed }
+    }
+
+    private fun normalizeTitle(
+        rawTitle: String?,
+        appNameHint: String,
+        conversationTitle: String?,
+        isGroupConversation: Boolean,
+        messagingEntries: List<MessagingEntry>,
+    ): String? {
+        if (isGroupConversation && !conversationTitle.isNullOrBlank()) {
+            return stripMessageCountSuffix(conversationTitle)
+        }
+        val cleaned = stripMessageCountSuffix(rawTitle)
+        if (messagingEntries.isNotEmpty()) {
+            val nonSelfSender = messagingEntries.lastOrNull { !it.isSelf && !it.sender.isNullOrBlank() }?.sender
+            if (cleaned.isNullOrBlank() ||
+                cleaned.equals("WhatsApp", ignoreCase = true) ||
+                cleaned.equals(appNameHint, ignoreCase = true)
+            ) {
+                if (!nonSelfSender.isNullOrBlank()) {
+                    return nonSelfSender
+                }
+            }
+        }
+        return cleaned
+    }
+
+    private fun isMediaOrStickerPhrase(text: String): Boolean {
+        val lower = text.lowercase()
+        return lower.contains("sticker") ||
+            lower.contains("gif") ||
+            lower.contains("📷") ||
+            lower.contains("🖼") ||
+            lower.contains("photo") ||
+            lower.contains("image")
+    }
+
+    private fun isTransientOngoingSyncNoise(
+        pkg: String,
+        title: String?,
+        text: String?,
+        bigText: String?,
+    ): Boolean {
+        val lowerPkg = pkg.lowercase()
+        val combined = listOfNotNull(title, text, bigText).joinToString(" ").lowercase()
+        if (lowerPkg == "com.whatsapp" || lowerPkg == "com.whatsapp.w4b") {
+            return combined.contains("checking for new messages") ||
+                combined.contains("you may have new messages") ||
+                combined.contains("backing up messages") ||
+                combined.contains("backup in progress") ||
+                combined.contains("preparing backup") ||
+                combined.contains("restoring media") ||
+                combined.contains("finishing backup") ||
+                combined.contains("syncing messages") ||
+                combined.contains("downloading...") ||
+                combined.contains("uploading...")
+        }
+        return false
     }
 
     private fun extractExpandedText(extras: Bundle): String? {
@@ -441,6 +797,7 @@ class NotistarListenerService : NotificationListenerService() {
         text: String?,
         bigText: String?,
         showChronometer: Boolean,
+        hasMessagingStyle: Boolean = false,
     ): Boolean {
         if (notification.category == Notification.CATEGORY_CALL) return true
         val template = extras.getString("android.template").orEmpty()
@@ -451,6 +808,12 @@ class NotistarListenerService : NotificationListenerService() {
             !template.contains("MediaStyle", ignoreCase = true)
         ) {
             return true
+        }
+        if (notification.category == Notification.CATEGORY_MESSAGE ||
+            hasMessagingStyle ||
+            template.contains("MessagingStyle", ignoreCase = true)
+        ) {
+            return false
         }
         val combined = listOfNotNull(title, text, bigText).joinToString(" ").lowercase()
         return combined.contains("ongoing call") ||
@@ -563,6 +926,17 @@ class NotistarListenerService : NotificationListenerService() {
                         eldest: MutableMap.MutableEntry<String, PendingIntent>?
                     ): Boolean = size > 500
                 }
+            )
+
+        private val processedMediaKeys: MutableSet<String> =
+            Collections.synchronizedSet(
+                Collections.newSetFromMap(
+                    object : LinkedHashMap<String, Boolean>(512, 0.75f, true) {
+                        override fun removeEldestEntry(
+                            eldest: MutableMap.MutableEntry<String, Boolean>?
+                        ): Boolean = size > 500
+                    }
+                )
             )
 
         fun cacheContentIntent(key: String, intent: PendingIntent) {

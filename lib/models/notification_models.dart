@@ -78,6 +78,7 @@ class NotificationRecord {
         pkg.contains('.phone')) {
       return true;
     }
+    if (category == 'msg') return false;
     final combined = '${title ?? ''} ${text ?? ''}'.toLowerCase();
     return combined.contains('missed call') ||
         combined.contains('missed voice call') ||
@@ -377,7 +378,10 @@ class CaptureSettings {
     required this.keepAliveEnabled,
     required this.dedupWindowMs,
     required this.ignoredPackages,
-    this.defaultFeedFilter = 'no_ongoing',
+    this.blockedCapturePackages = const {},
+    this.defaultFeedFilter = 'all',
+    this.showNoOngoingFilter = false,
+    this.showSystemUiTag = false,
     this.themeMode = 'system',
   });
 
@@ -385,15 +389,21 @@ class CaptureSettings {
   final bool keepAliveEnabled;
   final int dedupWindowMs;
   final Set<String> ignoredPackages;
+  final Set<String> blockedCapturePackages;
   final String defaultFeedFilter;
+  final bool showNoOngoingFilter;
+  final bool showSystemUiTag;
   final String themeMode;
 
   static const defaults = CaptureSettings(
     captureEnabled: true,
-    keepAliveEnabled: true,
+    keepAliveEnabled: false,
     dedupWindowMs: 1000,
     ignoredPackages: {},
-    defaultFeedFilter: 'no_ongoing',
+    blockedCapturePackages: {},
+    defaultFeedFilter: 'all',
+    showNoOngoingFilter: false,
+    showSystemUiTag: false,
     themeMode: 'system',
   );
 
@@ -413,14 +423,27 @@ class CaptureSettings {
             ?.whereType<String>()
             .toSet() ??
         <String>{};
+    final blockedPkgs = (map['blockedCapturePackages'] as List<dynamic>?)
+            ?.whereType<String>()
+            .toSet() ??
+        <String>{};
+    final showNoOngoing = map['showNoOngoingFilter'] == true;
+    final showSysTag = map['showSystemUiTag'] == true;
+    final parsedDefault = FeedSearchFilters.normalizeDefaultFilter(
+      map['defaultFeedFilter'] as String?,
+    );
     return CaptureSettings(
       captureEnabled: map['captureEnabled'] != false,
-      keepAliveEnabled: map['keepAliveEnabled'] != false,
+      keepAliveEnabled: map['keepAliveEnabled'] == true,
       dedupWindowMs: (map['dedupWindowMs'] as num?)?.toInt() ?? 1000,
       ignoredPackages: pkgs,
-      defaultFeedFilter: FeedSearchFilters.normalizeDefaultFilter(
-        map['defaultFeedFilter'] as String?,
-      ),
+      blockedCapturePackages: blockedPkgs,
+      defaultFeedFilter:
+          (!showNoOngoing && parsedDefault == 'no_ongoing')
+              ? 'all'
+              : parsedDefault,
+      showNoOngoingFilter: showNoOngoing,
+      showSystemUiTag: showSysTag,
       themeMode: normalizeThemeMode(map['themeMode'] as String?),
     );
   }
@@ -469,7 +492,7 @@ class ImportResult {
 class FeedSearchFilters {
   const FeedSearchFilters({
     this.query = '',
-    this.filterMode = 'no_ongoing',
+    this.filterMode = 'all',
     this.selectedPackages = const {},
     this.starredOnly = false,
     this.timePreset = 'any',
@@ -498,7 +521,7 @@ class FeedSearchFilters {
   static String normalizeDefaultFilter(String? value) {
     return value != null && allowedDefaultFilters.contains(value)
         ? value
-        : 'no_ongoing';
+        : 'all';
   }
 
   static String defaultFilterLabel(String value) {
@@ -519,16 +542,16 @@ class FeedSearchFilters {
 
   static FeedSearchFilters forDefaultFilter(String defaultFilter) {
     switch (normalizeDefaultFilter(defaultFilter)) {
-      case 'all':
-      case 'apps':
-        return const FeedSearchFilters(filterMode: 'all');
       case 'calls':
         return const FeedSearchFilters(filterMode: 'calls');
       case 'today':
         return const FeedSearchFilters(filterMode: 'all', timePreset: 'today');
       case 'no_ongoing':
-      default:
         return const FeedSearchFilters(filterMode: 'no_ongoing');
+      case 'all':
+      case 'apps':
+      default:
+        return const FeedSearchFilters(filterMode: 'all');
     }
   }
 
@@ -921,6 +944,98 @@ class StorageDeletePreview {
     return StorageDeletePreview(
       count: (map['count'] as num?)?.toInt() ?? 0,
       imageCount: (map['imageCount'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+class ScreenTimeAppStorageInfo {
+  const ScreenTimeAppStorageInfo({
+    required this.packageName,
+    required this.appName,
+    required this.sessionCount,
+    required this.durationMs,
+    this.latestAt = 0,
+  });
+
+  final String packageName;
+  final String appName;
+  final int sessionCount;
+  final int durationMs;
+  final int latestAt;
+
+  factory ScreenTimeAppStorageInfo.fromMap(Map<dynamic, dynamic> map) {
+    return ScreenTimeAppStorageInfo(
+      packageName: (map['packageName'] as String?) ?? '',
+      appName: (map['appName'] as String?) ?? 'Unknown App',
+      sessionCount: (map['sessionCount'] as num?)?.toInt() ?? 0,
+      durationMs: (map['durationMs'] as num?)?.toInt() ?? 0,
+      latestAt: (map['latestAt'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+class ScreenTimeStorageBreakdown {
+  const ScreenTimeStorageBreakdown({
+    required this.sessionCount,
+    required this.unlockCount,
+    required this.totalDurationMs,
+    this.earliestAt,
+    this.latestAt,
+    required this.apps,
+  });
+
+  final int sessionCount;
+  final int unlockCount;
+  final int totalDurationMs;
+  final int? earliestAt;
+  final int? latestAt;
+  final List<ScreenTimeAppStorageInfo> apps;
+
+  static const empty = ScreenTimeStorageBreakdown(
+    sessionCount: 0,
+    unlockCount: 0,
+    totalDurationMs: 0,
+    apps: [],
+  );
+
+  factory ScreenTimeStorageBreakdown.fromMap(Map<dynamic, dynamic> map) {
+    final rawApps = map['apps'] as List? ?? const [];
+    return ScreenTimeStorageBreakdown(
+      sessionCount: (map['sessionCount'] as num?)?.toInt() ?? 0,
+      unlockCount: (map['unlockCount'] as num?)?.toInt() ?? 0,
+      totalDurationMs: (map['totalDurationMs'] as num?)?.toInt() ?? 0,
+      earliestAt: (map['earliestAt'] as num?)?.toInt(),
+      latestAt: (map['latestAt'] as num?)?.toInt(),
+      apps: rawApps
+          .whereType<Map>()
+          .map(ScreenTimeAppStorageInfo.fromMap)
+          .toList(),
+    );
+  }
+}
+
+class ScreenTimeDeletePreview {
+  const ScreenTimeDeletePreview({
+    required this.sessionCount,
+    required this.unlockCount,
+    required this.totalDurationMs,
+  });
+
+  final int sessionCount;
+  final int unlockCount;
+  final int totalDurationMs;
+
+  static const empty = ScreenTimeDeletePreview(
+    sessionCount: 0,
+    unlockCount: 0,
+    totalDurationMs: 0,
+  );
+
+  factory ScreenTimeDeletePreview.fromMap(Map<dynamic, dynamic> map) {
+    return ScreenTimeDeletePreview(
+      sessionCount: (map['sessionCount'] as num?)?.toInt() ?? 0,
+      unlockCount: (map['unlockCount'] as num?)?.toInt() ?? 0,
+      totalDurationMs: (map['totalDurationMs'] as num?)?.toInt() ?? 0,
     );
   }
 }

@@ -199,23 +199,36 @@ object ScreenTimeHelper {
             if (homePackages.contains(pkg)) "Home Screen" else appName(pkg)
 
         val sevenDaysAgo = addCalendarDays(normalizeDayStart(now), -7)
+        val deletedBeforeMs = NotistarPrefs.getScreenDeletedBeforeMs(context)
         val persistedLastSync = NotistarPrefs.getLastScreenSyncAt(context)
-        val needsBackfill = !NotistarPrefs.isScreenHabitBackfilled(context)
-        val queryStart = if (!needsBackfill && persistedLastSync > 0L) {
+        val needsBackfill = !NotistarPrefs.isScreenHabitBackfilled(context) && deletedBeforeMs <= 0L
+        val rawQueryStart = if (!needsBackfill && persistedLastSync > 0L) {
             maxOf(sevenDaysAgo, persistedLastSync - (12L * HOUR_MS))
         } else {
             sevenDaysAgo
         }
-        val minWriteEndAt = if (!needsBackfill && persistedLastSync > 0L) {
-            (persistedLastSync - 60_000L).coerceAtLeast(0L)
-        } else {
-            0L
+        val queryStart = maxOf(rawQueryStart, deletedBeforeMs)
+        if (queryStart >= now) {
+            lastSyncAtMs = now
+            NotistarPrefs.setLastScreenSyncAt(context, now)
+            return
         }
-        val replaceFromStartAtMs = if (needsBackfill || persistedLastSync <= 0L) {
-            queryStart
-        } else {
-            maxOf(queryStart, persistedLastSync - (15L * 60_000L))
-        }
+        val minWriteEndAt = maxOf(
+            deletedBeforeMs,
+            if (!needsBackfill && persistedLastSync > 0L) {
+                (persistedLastSync - 60_000L).coerceAtLeast(0L)
+            } else {
+                0L
+            }
+        )
+        val replaceFromStartAtMs = maxOf(
+            deletedBeforeMs,
+            if (needsBackfill || persistedLastSync <= 0L) {
+                queryStart
+            } else {
+                maxOf(queryStart, persistedLastSync - (15L * 60_000L))
+            }
+        )
 
         val rawSegments = ArrayList<NotificationDatabaseHelper.ScreenSessionRecord>()
         val collectedUnlocks = ArrayList<Long>()
@@ -275,6 +288,7 @@ object ScreenTimeHelper {
                 events.getNextEvent(event)
                 val pkg = event.packageName
                 val ts = event.timeStamp
+                if (ts < deletedBeforeMs) continue
                 val type = event.eventType
 
                 if (isForegroundEvent(type)) {
@@ -370,13 +384,40 @@ object ScreenTimeHelper {
             lastActiveForegroundPackages = HashSet(pkgSessionStart.keys)
             closeActiveForeground(now)
 
+            val globalDeletedRanges = NotistarPrefs.getScreenDeletedRanges(context)
+            val pkgDeletedRanges = NotistarPrefs.getScreenDeletedRangesByPackage(context)
             val mergedSessions = mergeIntraPackageSessions(rawSegments, resumeTransitions)
+                .flatMap { seg ->
+                    val pkgRanges = pkgDeletedRanges[seg.packageName]
+                    val combinedExclusions = when {
+                        globalDeletedRanges.isEmpty() && pkgRanges.isNullOrEmpty() -> emptyList()
+                        pkgRanges.isNullOrEmpty() -> globalDeletedRanges
+                        globalDeletedRanges.isEmpty() -> pkgRanges
+                        else -> mergeTimeIntervals(globalDeletedRanges + pkgRanges)
+                    }
+                    val startClamped = maxOf(seg.startAt, deletedBeforeMs)
+                    if (seg.endAt <= startClamped) {
+                        emptyList()
+                    } else if (combinedExclusions.isEmpty()) {
+                        listOf(seg.copy(startAt = startClamped, durationMs = seg.endAt - startClamped))
+                    } else {
+                        subtractTimeIntervals(startClamped, seg.endAt, combinedExclusions)
+                            .map { (s, e) ->
+                                seg.copy(startAt = s, endAt = e, durationMs = e - s)
+                            }
+                    }
+                }
                 .filter { it.durationMs >= 1000L }
+
+            val filteredUnlocks = collectedUnlocks.filter { ts ->
+                ts >= deletedBeforeMs &&
+                    globalDeletedRanges.none { (s, e) -> ts in s..e }
+            }
 
             NotificationDatabaseHelper.getInstance(context)
                 .saveScreenTimeSnapshot(
                     sessions = mergedSessions,
-                    unlocks = collectedUnlocks,
+                    unlocks = filteredUnlocks,
                     minEndAtMs = minWriteEndAt,
                     replaceFromStartAtMs = replaceFromStartAtMs,
                 )
@@ -591,8 +632,13 @@ object ScreenTimeHelper {
             }
         }
 
+        val deletedBeforeMs = NotistarPrefs.getScreenDeletedBeforeMs(context)
+        val globalDeletedRanges = NotistarPrefs.getScreenDeletedRanges(context)
+        val pkgDeletedRanges = NotistarPrefs.getScreenDeletedRangesByPackage(context)
         for (idx in 0 until 7) {
-            if (dailyTotalMs[idx] == 0L && usageStatsManager != null) {
+            val dayDeleted = deletedBeforeMs > dayStarts[idx] ||
+                globalDeletedRanges.any { (s, e) -> e >= dayStarts[idx] && s <= dayEnds[idx] }
+            if (dailyTotalMs[idx] == 0L && usageStatsManager != null && !dayDeleted) {
                 try {
                     val dailyStats = usageStatsManager.queryUsageStats(
                         UsageStatsManager.INTERVAL_DAILY,
@@ -604,6 +650,10 @@ object ScreenTimeHelper {
                         for (stats in dailyStats) {
                             val pkg = stats.packageName ?: continue
                             if (!isTrackableApp(pkg)) continue
+                            val pkgBlockedForDay = pkgDeletedRanges[pkg]?.any { (s, e) ->
+                                e >= dayStarts[idx] && s <= dayEnds[idx]
+                            } == true
+                            if (pkgBlockedForDay) continue
                             val span = stats.lastTimeStamp - stats.firstTimeStamp
                             // Skip compacted multi-day weekly/monthly buckets on old history dates.
                             if (span > DAY_MS + (6L * HOUR_MS)) continue

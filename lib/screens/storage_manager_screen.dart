@@ -6,6 +6,7 @@ import '../theme/notistar_theme.dart';
 import '../utils/formatters.dart';
 import '../widgets/app_icon_avatar.dart';
 import '../widgets/date_filter_sheet.dart';
+import 'saved_images_screen.dart';
 
 class StorageManagerScreen extends StatefulWidget {
   const StorageManagerScreen({
@@ -487,6 +488,19 @@ class _StorageManagerScreenState extends State<StorageManagerScreen> {
     }
   }
 
+  Future<void> _openSavedImagesManager() async {
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(
+        builder: (_) => SavedImagesScreen(
+          api: widget.api,
+          onChanged: () async {
+            await Future.wait([_loadAll(), widget.onChanged()]);
+          },
+        ),
+      ),
+    );
+  }
+
   Future<void> _confirmClearImagesOnly() async {
     if (_breakdown.imageCount <= 0 || _busy) return;
     final confirmed = await showDialog<bool>(
@@ -494,7 +508,7 @@ class _StorageManagerScreenState extends State<StorageManagerScreen> {
       builder: (ctx) => AlertDialog(
         title: const Text('Clear Saved Images'),
         content: Text(
-          'Remove ${_breakdown.imageCount} cached notification images (${formatBytes(_breakdown.imageBytes)})? Text records will stay intact.',
+          'Remove ${_breakdown.imageCount} cached images (${formatBytes(_breakdown.imageBytes)})?',
         ),
         actions: [
           TextButton(
@@ -502,8 +516,12 @@ class _StorageManagerScreenState extends State<StorageManagerScreen> {
             child: const Text('Cancel'),
           ),
           FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: ctx.nsColors.redInk,
+              foregroundColor: Colors.white,
+            ),
             onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('Clear Images'),
+            child: const Text('Clear'),
           ),
         ],
       ),
@@ -516,7 +534,7 @@ class _StorageManagerScreenState extends State<StorageManagerScreen> {
       await Future.wait([_loadAll(), widget.onChanged()]);
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Cleared $cleared saved images')),
+        SnackBar(content: Text('Cleared $cleared images')),
       );
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -529,23 +547,13 @@ class _StorageManagerScreenState extends State<StorageManagerScreen> {
 
     Widget buildCard({required Widget child}) {
       return Container(
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(20),
-          boxShadow: ns.cardShadow,
-        ),
-        child: Material(
-          color: ns.surfaceCard,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(20),
-            side: BorderSide(color: ns.borderHairline, width: 1),
-          ),
-          clipBehavior: Clip.antiAlias,
-          child: Padding(padding: const EdgeInsets.all(16), child: child),
-        ),
+        decoration: ns.cardDecoration(radius: 20),
+        child: Padding(padding: const EdgeInsets.all(16), child: child),
       );
     }
 
     return Scaffold(
+      backgroundColor: ns.canvasBg,
       appBar: AppBar(
         title: Text(
           'Storage & Cleanup',
@@ -574,7 +582,7 @@ class _StorageManagerScreenState extends State<StorageManagerScreen> {
                                 size: 15, color: ns.accentPrimary),
                             const SizedBox(width: 7),
                             Text(
-                              'STORAGE BREAKDOWN',
+                              'STORAGE',
                               style: TextStyle(
                                 fontSize: 11,
                                 fontWeight: FontWeight.w700,
@@ -583,13 +591,23 @@ class _StorageManagerScreenState extends State<StorageManagerScreen> {
                               ),
                             ),
                             const Spacer(),
-                            Text(
-                              formatBytes(_breakdown.totalSizeBytes),
-                              style: TextStyle(
-                                fontSize: 14,
-                                fontWeight: FontWeight.w800,
-                                color: ns.inkPrimary,
-                                fontFeatures: _tabular,
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 9,
+                                vertical: 3,
+                              ),
+                              decoration: BoxDecoration(
+                                color: ns.accentPrimarySoft,
+                                borderRadius: BorderRadius.circular(999),
+                              ),
+                              child: Text(
+                                formatBytes(_breakdown.totalSizeBytes),
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w800,
+                                  color: ns.accentPrimary,
+                                  fontFeatures: _tabular,
+                                ),
                               ),
                             ),
                           ],
@@ -599,7 +617,7 @@ class _StorageManagerScreenState extends State<StorageManagerScreen> {
                           children: [
                             Expanded(
                               child: _StorageMiniStat(
-                                label: 'Archive DB',
+                                label: 'Database',
                                 value: formatBytes(_breakdown.dbFileBytes),
                                 sub: '${_breakdown.totalCount} records',
                               ),
@@ -610,23 +628,30 @@ class _StorageManagerScreenState extends State<StorageManagerScreen> {
                                 label: 'Saved Images',
                                 value: formatBytes(_breakdown.imageBytes),
                                 sub: '${_breakdown.imageCount} files',
+                                onTap: _busy ? null : _openSavedImagesManager,
                               ),
                             ),
                           ],
                         ),
                         if (_breakdown.imageCount > 0) ...[
-                          const SizedBox(height: 10),
-                          Align(
-                            alignment: Alignment.centerRight,
-                            child: TextButton.icon(
-                              onPressed:
-                                  _busy ? null : _confirmClearImagesOnly,
-                              icon: const Icon(
-                                Icons.hide_image_outlined,
-                                size: 16,
+                          const SizedBox(height: 12),
+                          Row(
+                            children: [
+                              Expanded(
+                                child: _StoragePillButton(
+                                  icon: Icons.photo_library_outlined,
+                                  label: 'Manage images',
+                                  onTap: _busy ? null : _openSavedImagesManager,
+                                ),
                               ),
-                              label: const Text('Clear saved images only'),
-                            ),
+                              const SizedBox(width: 8),
+                              _StoragePillButton(
+                                icon: Icons.delete_outline_rounded,
+                                label: 'Clear',
+                                isDestructive: true,
+                                onTap: _busy ? null : _confirmClearImagesOnly,
+                              ),
+                            ],
                           ),
                         ],
                       ],
@@ -643,7 +668,7 @@ class _StorageManagerScreenState extends State<StorageManagerScreen> {
                                 size: 15, color: ns.redInk),
                             const SizedBox(width: 7),
                             Text(
-                              'TARGETED DELETION',
+                              'CLEANUP',
                               style: TextStyle(
                                 fontSize: 11,
                                 fontWeight: FontWeight.w700,
@@ -653,17 +678,9 @@ class _StorageManagerScreenState extends State<StorageManagerScreen> {
                             ),
                           ],
                         ),
-                        const SizedBox(height: 6),
+                        const SizedBox(height: 12),
                         Text(
-                          'Combine app and date filters to delete by app, by date, by both, or clear all.',
-                          style: TextStyle(
-                            fontSize: 12.5,
-                            color: ns.inkSecondary,
-                          ),
-                        ),
-                        const SizedBox(height: 14),
-                        Text(
-                          'By App',
+                          'App',
                           style: TextStyle(
                             fontSize: 12.5,
                             fontWeight: FontWeight.w700,
@@ -675,26 +692,27 @@ class _StorageManagerScreenState extends State<StorageManagerScreen> {
                           spacing: 8,
                           runSpacing: 8,
                           children: [
-                            ChoiceChip(
-                              label: const Text('All apps'),
+                            _TactileFilterPill(
+                              label: 'All apps',
                               selected: _selectedPackages.isEmpty,
-                              onSelected: (_) {
+                              onTap: () {
                                 setState(() => _selectedPackages.clear());
                                 _refreshPreview();
                               },
                             ),
-                            ActionChip(
-                              avatar: const Icon(Icons.apps_rounded, size: 16),
-                              label: Text(_selectedPackages.isEmpty
+                            _TactileFilterPill(
+                              icon: Icons.apps_rounded,
+                              label: _selectedPackages.isEmpty
                                   ? 'Pick apps...'
-                                  : _appScopeSummary()),
-                              onPressed: _openAppPickerSheet,
+                                  : _appScopeSummary(),
+                              selected: _selectedPackages.isNotEmpty,
+                              onTap: _openAppPickerSheet,
                             ),
                           ],
                         ),
                         const SizedBox(height: 14),
                         Text(
-                          'By Date',
+                          'Date',
                           style: TextStyle(
                             fontSize: 12.5,
                             fontWeight: FontWeight.w700,
@@ -721,10 +739,10 @@ class _StorageManagerScreenState extends State<StorageManagerScreen> {
                                 label: 'Older than 90d'
                               ),
                             ])
-                              ChoiceChip(
-                                label: Text(opt.label),
+                              _TactileFilterPill(
+                                label: opt.label,
                                 selected: _dateScope == opt.scope,
-                                onSelected: (_) {
+                                onTap: () {
                                   setState(() {
                                     _dateScope = opt.scope;
                                     _customRange = null;
@@ -732,45 +750,37 @@ class _StorageManagerScreenState extends State<StorageManagerScreen> {
                                   _refreshPreview();
                                 },
                               ),
-                            ActionChip(
-                              avatar: const Icon(
-                                Icons.calendar_month_rounded,
-                                size: 15,
-                              ),
-                              label: Text(_dateScope == _DateScope.custom
+                            _TactileFilterPill(
+                              icon: Icons.calendar_month_rounded,
+                              label: _dateScope == _DateScope.custom
                                   ? _dateScopeSummary()
-                                  : 'Custom range...'),
-                              onPressed: _openCustomDateSheet,
+                                  : 'Custom',
+                              selected: _dateScope == _DateScope.custom,
+                              onTap: _openCustomDateSheet,
                             ),
                           ],
                         ),
-                        const SizedBox(height: 10),
-                        SwitchListTile(
-                          contentPadding: EdgeInsets.zero,
-                          title: Text(
-                            'Keep starred notifications',
-                            style: TextStyle(
-                              fontSize: 14,
-                              fontWeight: FontWeight.w600,
-                              color: ns.inkPrimary,
-                            ),
-                          ),
-                          subtitle: Text(
-                            _keepStarred
-                                ? 'Starred notifications are protected'
-                                : 'Starred notifications in this filter will be deleted',
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: ns.inkSecondary,
-                            ),
-                          ),
-                          value: _keepStarred,
-                          onChanged: (v) {
-                            setState(() => _keepStarred = v);
-                            _refreshPreview();
-                          },
-                        ),
                         const SizedBox(height: 8),
+                        Material(
+                          type: MaterialType.transparency,
+                          child: SwitchListTile(
+                            contentPadding: EdgeInsets.zero,
+                            title: Text(
+                              'Keep starred',
+                              style: TextStyle(
+                                fontSize: 14,
+                                fontWeight: FontWeight.w600,
+                                color: ns.inkPrimary,
+                              ),
+                            ),
+                            value: _keepStarred,
+                            onChanged: (v) {
+                              setState(() => _keepStarred = v);
+                              _refreshPreview();
+                            },
+                          ),
+                        ),
+                        const SizedBox(height: 6),
                         Container(
                           width: double.infinity,
                           padding: const EdgeInsets.symmetric(
@@ -782,23 +792,14 @@ class _StorageManagerScreenState extends State<StorageManagerScreen> {
                             borderRadius: BorderRadius.circular(14),
                             border: Border.all(color: ns.borderHairline),
                           ),
-                          child: Row(
-                            children: [
-                              Icon(Icons.filter_alt_outlined,
-                                  size: 16, color: ns.inkSecondary),
-                              const SizedBox(width: 8),
-                              Expanded(
-                                child: Text(
-                                  'Matching: ${_preview.count} notifications (${_preview.imageCount} images)',
-                                  style: TextStyle(
-                                    fontSize: 12.5,
-                                    fontWeight: FontWeight.w700,
-                                    color: ns.inkPrimary,
-                                    fontFeatures: _tabular,
-                                  ),
-                                ),
-                              ),
-                            ],
+                          child: Text(
+                            'Matching: ${_preview.count} notifications (${_preview.imageCount} images)',
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w700,
+                              color: ns.inkPrimary,
+                              fontFeatures: _tabular,
+                            ),
                           ),
                         ),
                         const SizedBox(height: 12),
@@ -820,7 +821,7 @@ class _StorageManagerScreenState extends State<StorageManagerScreen> {
                                 size: 18),
                             label: Text(
                               _preview.count <= 0
-                                  ? 'Nothing matching to delete'
+                                  ? 'Delete matching'
                                   : 'Delete ${_preview.count} matching',
                               style:
                                   const TextStyle(fontWeight: FontWeight.w700),
@@ -831,58 +832,26 @@ class _StorageManagerScreenState extends State<StorageManagerScreen> {
                     ),
                   ),
                   const SizedBox(height: 12),
-                  buildCard(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
-                          children: [
-                            Icon(Icons.delete_forever_rounded,
-                                size: 16, color: ns.redInk),
-                            const SizedBox(width: 7),
-                            Text(
-                              'FULL ARCHIVE RESET',
-                              style: TextStyle(
-                                fontSize: 11,
-                                fontWeight: FontWeight.w700,
-                                letterSpacing: 0.8,
-                                color: ns.inkSecondary,
-                              ),
-                            ),
-                          ],
+                  SizedBox(
+                    width: double.infinity,
+                    height: 46,
+                    child: OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: ns.redInk,
+                        backgroundColor: ns.surfaceCard,
+                        side: BorderSide(color: ns.redBorder),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(999),
                         ),
-                        const SizedBox(height: 6),
-                        Text(
-                          'Delete all archived notifications across every app and date.',
-                          style: TextStyle(
-                            fontSize: 12.5,
-                            color: ns.inkSecondary,
-                          ),
-                        ),
-                        const SizedBox(height: 12),
-                        SizedBox(
-                          width: double.infinity,
-                          height: 44,
-                          child: OutlinedButton.icon(
-                            style: OutlinedButton.styleFrom(
-                              foregroundColor: ns.redInk,
-                              side: BorderSide(color: ns.redBorder),
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(999),
-                              ),
-                            ),
-                            onPressed: _busy || _breakdown.totalCount <= 0
-                                ? null
-                                : _confirmWipeAll,
-                            icon: const Icon(Icons.delete_sweep_rounded,
-                                size: 18),
-                            label: const Text(
-                              'Delete All Notifications',
-                              style: TextStyle(fontWeight: FontWeight.w700),
-                            ),
-                          ),
-                        ),
-                      ],
+                      ),
+                      onPressed: _busy || _breakdown.totalCount <= 0
+                          ? null
+                          : _confirmWipeAll,
+                      icon: const Icon(Icons.delete_sweep_rounded, size: 18),
+                      label: const Text(
+                        'Delete All Notifications',
+                        style: TextStyle(fontWeight: FontWeight.w700),
+                      ),
                     ),
                   ),
                 ],
@@ -892,57 +861,186 @@ class _StorageManagerScreenState extends State<StorageManagerScreen> {
   }
 }
 
+class _StoragePillButton extends StatelessWidget {
+  const _StoragePillButton({
+    required this.icon,
+    required this.label,
+    required this.onTap,
+    this.isDestructive = false,
+  });
+
+  final IconData icon;
+  final String label;
+  final VoidCallback? onTap;
+  final bool isDestructive;
+
+  @override
+  Widget build(BuildContext context) {
+    final ns = context.nsColors;
+    final fg = isDestructive ? ns.redInk : ns.inkPrimary;
+    final bg = isDestructive ? ns.redBg : ns.surfaceInput;
+    final border = isDestructive ? ns.redBorder : ns.borderHairline;
+
+    return Material(
+      color: bg,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(999),
+        side: BorderSide(color: border),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(icon, size: 16, color: fg),
+              const SizedBox(width: 6),
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w700,
+                  color: fg,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _TactileFilterPill extends StatelessWidget {
+  const _TactileFilterPill({
+    this.icon,
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final IconData? icon;
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final ns = context.nsColors;
+    return Material(
+      color: selected ? ns.accentPrimarySoft : ns.surfaceInput,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(999),
+        side: BorderSide(
+          color: selected ? ns.borderHighlight : ns.borderHairline,
+        ),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (icon != null) ...[
+                Icon(
+                  icon,
+                  size: 15,
+                  color: selected ? ns.accentPrimary : ns.inkSecondary,
+                ),
+                const SizedBox(width: 6),
+              ],
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                  color: selected ? ns.accentPrimary : ns.inkPrimary,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _StorageMiniStat extends StatelessWidget {
   const _StorageMiniStat({
     required this.label,
     required this.value,
     required this.sub,
+    this.onTap,
   });
 
   final String label;
   final String value;
   final String sub;
+  final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
     final ns = context.nsColors;
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-      decoration: BoxDecoration(
-        color: ns.surfaceInput,
+    return Material(
+      color: ns.surfaceInput,
+      shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: ns.borderHairline),
+        side: BorderSide(color: ns.borderHairline),
       ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
-            label,
-            style: TextStyle(
-              fontSize: 11.5,
-              fontWeight: FontWeight.w600,
-              color: ns.inkSecondary,
-            ),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      label,
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
+                        color: ns.inkSecondary,
+                      ),
+                    ),
+                  ),
+                  if (onTap != null)
+                    Icon(
+                      Icons.chevron_right_rounded,
+                      size: 15,
+                      color: ns.inkTertiary,
+                    ),
+                ],
+              ),
+              const SizedBox(height: 4),
+              Text(
+                value,
+                style: TextStyle(
+                  fontSize: 18,
+                  fontWeight: FontWeight.w800,
+                  color: ns.inkPrimary,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
+              ),
+              Text(
+                sub,
+                style: TextStyle(
+                  fontSize: 11,
+                  color: ns.inkTertiary,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
+              ),
+            ],
           ),
-          const SizedBox(height: 4),
-          Text(
-            value,
-            style: TextStyle(
-              fontSize: 18,
-              fontWeight: FontWeight.w800,
-              color: ns.inkPrimary,
-              fontFeatures: const [FontFeature.tabularFigures()],
-            ),
-          ),
-          Text(
-            sub,
-            style: TextStyle(
-              fontSize: 11,
-              color: ns.inkTertiary,
-              fontFeatures: const [FontFeature.tabularFigures()],
-            ),
-          ),
-        ],
+        ),
       ),
     );
   }

@@ -404,8 +404,186 @@ class FakeNotistarApi implements NotistarApi {
     return cleared;
   }
 
+  @override
+  Future<List<NotificationRecord>> getSavedImageRecords({
+    String? packageName,
+    int limit = 300,
+  }) async {
+    return _records
+        .where(
+          (r) =>
+              r.imagePath != null &&
+              r.imagePath!.isNotEmpty &&
+              (packageName == null || r.packageName == packageName),
+        )
+        .take(limit)
+        .toList();
+  }
+
+  @override
+  Future<int> deleteSavedImagesByIds(List<int> ids) async {
+    var cleared = 0;
+    final idSet = ids.toSet();
+    for (var i = 0; i < _records.length; i++) {
+      final r = _records[i];
+      if (idSet.contains(r.id) && r.imagePath != null) {
+        cleared++;
+        _records[i] = NotificationRecord(
+          id: r.id,
+          notificationKey: r.notificationKey,
+          packageName: r.packageName,
+          appName: r.appName,
+          title: r.title,
+          text: r.text,
+          bigText: r.bigText,
+          subText: r.subText,
+          summaryText: r.summaryText,
+          conversationTitle: r.conversationTitle,
+          category: r.category,
+          channelId: r.channelId,
+          postedAt: r.postedAt,
+          capturedAt: r.capturedAt,
+          removedAt: r.removedAt,
+          isOngoing: r.isOngoing,
+          isGroupSummary: r.isGroupSummary,
+          isStarred: r.isStarred,
+          isDeletedNotice: r.isDeletedNotice,
+          deletedOriginalText: r.deletedOriginalText,
+          actionUri: r.actionUri,
+        );
+      }
+    }
+    return cleared;
+  }
+
   final List<String> savedImagePaths = [];
   final List<Map<String, String?>> openedTargets = [];
+  final List<ScreenTimeSession> fakeScreenSessions = [];
+  final List<int> fakeScreenUnlocks = [];
+
+  @override
+  Future<ScreenTimeStorageBreakdown> getScreenTimeStorageBreakdown() async {
+    final byPkg = <String, List<ScreenTimeSession>>{};
+    var totalMs = 0;
+    for (final s in fakeScreenSessions) {
+      totalMs += s.durationMs;
+      byPkg.putIfAbsent(s.packageName, () => []).add(s);
+    }
+    final apps = byPkg.entries.map((e) {
+      final dur = e.value.fold<int>(0, (sum, s) => sum + s.durationMs);
+      final latest = e.value.fold<int>(
+        0,
+        (maxAt, s) => s.endAt > maxAt ? s.endAt : maxAt,
+      );
+      return ScreenTimeAppStorageInfo(
+        packageName: e.key,
+        appName: e.value.first.appName,
+        sessionCount: e.value.length,
+        durationMs: dur,
+        latestAt: latest,
+      );
+    }).toList()
+      ..sort((a, b) => b.durationMs.compareTo(a.durationMs));
+    return ScreenTimeStorageBreakdown(
+      sessionCount: fakeScreenSessions.length,
+      unlockCount: fakeScreenUnlocks.length,
+      totalDurationMs: totalMs,
+      apps: apps,
+    );
+  }
+
+  bool _matchesScreenDelete(
+    ScreenTimeSession s, {
+    List<String>? packageNames,
+    int? fromMs,
+    int? toMs,
+    int? olderThanDays,
+  }) {
+    if (packageNames != null &&
+        packageNames.isNotEmpty &&
+        !packageNames.contains(s.packageName)) {
+      return false;
+    }
+    if (olderThanDays != null && olderThanDays > 0) {
+      final cutoff = DateTime.now().millisecondsSinceEpoch -
+          (olderThanDays * 24 * 60 * 60 * 1000);
+      if (s.startAt > cutoff) return false;
+    } else {
+      if (fromMs != null && s.endAt < fromMs) return false;
+      if (toMs != null && s.startAt > toMs) return false;
+    }
+    return true;
+  }
+
+  @override
+  Future<ScreenTimeDeletePreview> previewDeleteScreenTime({
+    List<String>? packageNames,
+    int? fromMs,
+    int? toMs,
+    int? olderThanDays,
+  }) async {
+    final matching = fakeScreenSessions
+        .where(
+          (s) => _matchesScreenDelete(
+            s,
+            packageNames: packageNames,
+            fromMs: fromMs,
+            toMs: toMs,
+            olderThanDays: olderThanDays,
+          ),
+        )
+        .toList();
+    var uCount = 0;
+    if (packageNames == null || packageNames.isEmpty) {
+      uCount = fakeScreenUnlocks.where((ts) {
+        if (olderThanDays != null && olderThanDays > 0) {
+          final cutoff = DateTime.now().millisecondsSinceEpoch -
+              (olderThanDays * 24 * 60 * 60 * 1000);
+          return ts <= cutoff;
+        }
+        if (fromMs != null && ts < fromMs) return false;
+        if (toMs != null && ts > toMs) return false;
+        return true;
+      }).length;
+    }
+    return ScreenTimeDeletePreview(
+      sessionCount: matching.length,
+      unlockCount: uCount,
+      totalDurationMs: matching.fold(0, (sum, s) => sum + s.durationMs),
+    );
+  }
+
+  @override
+  Future<int> deleteScreenTimeByFilter({
+    List<String>? packageNames,
+    int? fromMs,
+    int? toMs,
+    int? olderThanDays,
+  }) async {
+    final before = fakeScreenSessions.length + fakeScreenUnlocks.length;
+    fakeScreenSessions.removeWhere(
+      (s) => _matchesScreenDelete(
+        s,
+        packageNames: packageNames,
+        fromMs: fromMs,
+        toMs: toMs,
+        olderThanDays: olderThanDays,
+      ),
+    );
+    if (packageNames == null || packageNames.isEmpty) {
+      fakeScreenUnlocks.removeWhere((ts) {
+        if (olderThanDays != null && olderThanDays > 0) {
+          final cutoff = DateTime.now().millisecondsSinceEpoch -
+              (olderThanDays * 24 * 60 * 60 * 1000);
+          return ts <= cutoff;
+        }
+        if (fromMs != null && ts < fromMs) return false;
+        if (toMs != null && ts > toMs) return false;
+        return true;
+      });
+    }
+    return before - (fakeScreenSessions.length + fakeScreenUnlocks.length);
+  }
 
   @override
   Future<String?> saveNotificationImage(String imagePath) async {
@@ -437,7 +615,11 @@ class FakeNotistarApi implements NotistarApi {
     int? dedupWindowMs,
     String? togglePackageName,
     bool? toggleIgnored,
+    String? toggleBlockedPackageName,
+    bool? toggleBlockedCapture,
     String? defaultFeedFilter,
+    bool? showNoOngoingFilter,
+    bool? showSystemUiTag,
     String? themeMode,
   }) async {
     final next = Set<String>.from(settings.ignoredPackages);
@@ -448,14 +630,30 @@ class FakeNotistarApi implements NotistarApi {
         next.remove(togglePackageName);
       }
     }
+    final nextBlocked = Set<String>.from(settings.blockedCapturePackages);
+    if (toggleBlockedPackageName != null && toggleBlockedCapture != null) {
+      if (toggleBlockedCapture) {
+        nextBlocked.add(toggleBlockedPackageName);
+      } else {
+        nextBlocked.remove(toggleBlockedPackageName);
+      }
+    }
+    final nextShowNoOngoing =
+        showNoOngoingFilter ?? settings.showNoOngoingFilter;
+    final rawDefault = defaultFeedFilter != null
+        ? FeedSearchFilters.normalizeDefaultFilter(defaultFeedFilter)
+        : settings.defaultFeedFilter;
+    final nextDefault =
+        (!nextShowNoOngoing && rawDefault == 'no_ongoing') ? 'all' : rawDefault;
     settings = CaptureSettings(
-      captureEnabled: captureEnabled ?? settings.captureEnabled,
+      captureEnabled: true,
       keepAliveEnabled: keepAliveEnabled ?? settings.keepAliveEnabled,
       dedupWindowMs: dedupWindowMs ?? settings.dedupWindowMs,
       ignoredPackages: next,
-      defaultFeedFilter: defaultFeedFilter != null
-          ? FeedSearchFilters.normalizeDefaultFilter(defaultFeedFilter)
-          : settings.defaultFeedFilter,
+      blockedCapturePackages: nextBlocked,
+      defaultFeedFilter: nextDefault,
+      showNoOngoingFilter: nextShowNoOngoing,
+      showSystemUiTag: showSystemUiTag ?? settings.showSystemUiTag,
       themeMode: themeMode != null
           ? CaptureSettings.normalizeThemeMode(themeMode)
           : settings.themeMode,
@@ -721,17 +919,26 @@ void main() {
     await tester.pumpWidget(NotistarApp(api: api));
     await tester.pumpAndSettle();
 
-    // Default "No ongoing" chip hides ongoing NoiseFit card; tapping "All" reveals it
+    // Default opens on "All" (ongoing NoiseFit visible) and "No ongoing" chip is hidden until enabled in Settings
     expect(
-      tester
-          .widget<ChoiceChip>(find.widgetWithText(ChoiceChip, 'No ongoing'))
-          .selected,
+      tester.widget<ChoiceChip>(find.widgetWithText(ChoiceChip, 'All')).selected,
       isTrue,
     );
-    expect(find.text('Your data is staying up to date'), findsNothing);
-    await tester.tap(find.widgetWithText(ChoiceChip, 'All'));
-    await tester.pumpAndSettle();
+    expect(find.widgetWithText(ChoiceChip, 'No ongoing'), findsNothing);
     expect(find.text('Your data is staying up to date'), findsOneWidget);
+
+    // Enable "Show 'No ongoing' filter" in Settings -> chip appears in Feed and hides ongoing items when selected
+    await tester.tap(find.byTooltip('Settings'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text("Show 'No ongoing' filter"));
+    await tester.pumpAndSettle();
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+
+    expect(find.widgetWithText(ChoiceChip, 'No ongoing'), findsOneWidget);
+    await tester.tap(find.widgetWithText(ChoiceChip, 'No ongoing'));
+    await tester.pumpAndSettle();
+    expect(find.text('Your data is staying up to date'), findsNothing);
     expect(find.text('Include ongoing'), findsNothing);
     expect(find.text('Apps only'), findsNothing);
   });
@@ -796,15 +1003,10 @@ void main() {
     await tester.pumpWidget(NotistarApp(api: api));
     await tester.pumpAndSettle();
 
-    // Default "No ongoing" hides non-call ongoing System UI while keeping calls & messages
+    // Default "All" shows all notifications including ongoing System UI
     expect(find.text('See you at 5'), findsOneWidget);
     expect(find.text('Mom'), findsOneWidget);
     expect(find.textContaining('1m 15s'), findsOneWidget);
-    expect(find.text('USB charging this device'), findsNothing);
-
-    // Tapping All shows all notifications including ongoing System UI
-    await tester.tap(find.widgetWithText(ChoiceChip, 'All'));
-    await tester.pumpAndSettle();
     await tester.scrollUntilVisible(
       find.text('USB charging this device'),
       120,
@@ -1219,8 +1421,9 @@ void main() {
     expect(find.text('Background Reliability Checklist'), findsNothing);
     expect(find.text('Ignore ongoing notifications'), findsNothing);
     expect(find.text('Ignore group summaries'), findsNothing);
-    expect(find.text('Capture incoming notifications'), findsOneWidget);
+    expect(find.text('Capture incoming notifications'), findsNothing);
     expect(find.text('Keep-alive foreground service'), findsNothing);
+    expect(find.text("Show 'No ongoing' filter"), findsOneWidget);
     await tester.scrollUntilVisible(find.text('Muted apps (1)'), 200);
     await tester.ensureVisible(find.text('Muted apps (1)'));
     await tester.pumpAndSettle();
@@ -1849,26 +2052,24 @@ void main() {
     expect(find.text('Ananya Sharma'), findsNothing);
     expect(api.moveTaskToBackCalls, 0);
 
-    // 3rd Back: Clear active filters -> Clean Feed timeline (No ongoing default)
+    // 3rd Back: Clear active filters -> Clean Feed timeline (All default)
     await tester.binding.handlePopRoute();
     await tester.pumpAndSettle();
     expect(find.text('Ananya Sharma'), findsOneWidget);
     expect(find.text('Papa'), findsOneWidget);
     expect(api.moveTaskToBackCalls, 0);
 
-    // Tapping All from No ongoing default -> Back returns to No ongoing instead of exiting
-    await tester.tap(find.widgetWithText(ChoiceChip, 'All'));
+    // Tapping Calls from All default -> Back returns to All instead of exiting
+    await tester.tap(find.widgetWithText(ChoiceChip, 'Calls'));
     await tester.pumpAndSettle();
     expect(
-      tester.widget<ChoiceChip>(find.widgetWithText(ChoiceChip, 'All')).selected,
+      tester.widget<ChoiceChip>(find.widgetWithText(ChoiceChip, 'Calls')).selected,
       isTrue,
     );
     await tester.binding.handlePopRoute();
     await tester.pumpAndSettle();
     expect(
-      tester
-          .widget<ChoiceChip>(find.widgetWithText(ChoiceChip, 'No ongoing'))
-          .selected,
+      tester.widget<ChoiceChip>(find.widgetWithText(ChoiceChip, 'All')).selected,
       isTrue,
     );
     expect(api.moveTaskToBackCalls, 0);
@@ -2292,42 +2493,49 @@ void main() {
     await tester.pumpWidget(NotistarApp(api: api));
     await tester.pumpAndSettle();
 
-    // All stays first; Default No ongoing is placed second with dot
+    // Initially defaults to All (with dot), and No ongoing chip is hidden
     expect(
-      tester.getTopLeft(find.widgetWithText(ChoiceChip, 'All')).dx,
-      lessThan(tester.getTopLeft(find.widgetWithText(ChoiceChip, 'No ongoing')).dx),
-    );
-    expect(
-      tester.widget<ChoiceChip>(find.widgetWithText(ChoiceChip, 'No ongoing')).avatar,
-      isNotNull,
+      tester.widget<ChoiceChip>(find.widgetWithText(ChoiceChip, 'All')).selected,
+      isTrue,
     );
     expect(
       tester.widget<ChoiceChip>(find.widgetWithText(ChoiceChip, 'All')).avatar,
-      isNull,
+      isNotNull,
     );
+    expect(find.widgetWithText(ChoiceChip, 'No ongoing'), findsNothing);
+    expect(find.text('Your data is staying up to date'), findsOneWidget);
 
     // Tapping Listening pill does not open Background Capture Health sheet
     await tester.tap(find.text('Listening'));
     await tester.pumpAndSettle();
     expect(find.text('Background Capture Health'), findsNothing);
 
-    // Open Settings -> Default feed filter -> switch to All
+    // Open Settings -> Enable "Show 'No ongoing' filter", then set Default feed filter to No ongoing
     await tester.tap(find.byTooltip('Settings'));
     await tester.pumpAndSettle();
-    await tester.scrollUntilVisible(find.text('Default feed filter'), 200);
+    await tester.tap(find.text('Default feed filter'));
+    await tester.pumpAndSettle();
+    expect(find.text('No ongoing'), findsNothing);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text("Show 'No ongoing' filter"));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('Default feed filter'));
     await tester.pumpAndSettle();
     expect(find.text('Default Feed Filter'), findsOneWidget);
-    await tester.tap(find.text('All').last);
+    await tester.tap(find.text('No ongoing').last);
     await tester.pumpAndSettle();
-    expect(find.text('Opens Feed on All'), findsOneWidget);
+    expect(find.text('Opens Feed on No ongoing'), findsOneWidget);
 
     await tester.pageBack();
     await tester.pumpAndSettle();
 
-    // Feed opens cleanly on All (NoiseFit visible), All is now first with dot
+    // Feed opens on No ongoing (NoiseFit hidden), All stays first and No ongoing is second with dot
     expect(
-      tester.widget<ChoiceChip>(find.widgetWithText(ChoiceChip, 'All')).selected,
+      tester
+          .widget<ChoiceChip>(find.widgetWithText(ChoiceChip, 'No ongoing'))
+          .selected,
       isTrue,
     );
     expect(
@@ -2338,23 +2546,25 @@ void main() {
     );
     expect(
       tester.widget<ChoiceChip>(find.widgetWithText(ChoiceChip, 'All')).avatar,
-      isNotNull,
+      isNull,
     );
     expect(
       tester.widget<ChoiceChip>(find.widgetWithText(ChoiceChip, 'No ongoing')).avatar,
-      isNull,
+      isNotNull,
     );
-    expect(find.text('Your data is staying up to date'), findsOneWidget);
-
-    // Tap No ongoing -> Back returns to All instead of exiting; next Back exits
-    await tester.tap(find.widgetWithText(ChoiceChip, 'No ongoing'));
-    await tester.pumpAndSettle();
     expect(find.text('Your data is staying up to date'), findsNothing);
+
+    // Tap All -> Back returns to No ongoing instead of exiting; next Back exits
+    await tester.tap(find.widgetWithText(ChoiceChip, 'All'));
+    await tester.pumpAndSettle();
+    expect(find.text('Your data is staying up to date'), findsOneWidget);
 
     await tester.binding.handlePopRoute();
     await tester.pumpAndSettle();
     expect(
-      tester.widget<ChoiceChip>(find.widgetWithText(ChoiceChip, 'All')).selected,
+      tester
+          .widget<ChoiceChip>(find.widgetWithText(ChoiceChip, 'No ongoing'))
+          .selected,
       isTrue,
     );
     expect(api.moveTaskToBackCalls, 0);
@@ -2572,6 +2782,10 @@ void main() {
       initialRecords: [rec],
     );
     addTearDown(api.dispose);
+    await api.updateSettings(
+      showNoOngoingFilter: true,
+      defaultFeedFilter: 'no_ongoing',
+    );
 
     await tester.pumpWidget(NotistarApp(api: api));
     await tester.pumpAndSettle();
@@ -2752,7 +2966,7 @@ void main() {
 
     await tester.tap(find.text('Rohan'));
     await tester.pumpAndSettle();
-    expect(find.text('Ended • 5m 20s'), findsOneWidget);
+    expect(find.text('Status'), findsNothing);
     expect(find.text('Started'), findsOneWidget);
     expect(find.text('Ended'), findsOneWidget);
   });
@@ -3140,8 +3354,8 @@ void main() {
     );
     expect(detailImage, findsOneWidget);
     final detailSize = tester.getSize(detailImage);
-    expect(detailSize.width, lessThanOrEqualTo(88));
-    expect(detailSize.height, lessThanOrEqualTo(88));
+    expect(detailSize.width, greaterThan(200));
+    expect(detailSize.height, lessThanOrEqualTo(260));
     expect(find.text('Attached image'), findsNothing);
     expect(find.text('Tap to view full size'), findsNothing);
 
@@ -3257,5 +3471,546 @@ void main() {
         'actionUri': 'https://notistar.local/doc',
       },
     ]);
+  });
+
+  testWidgets(
+      '27. Settings Screen Time Data manager deletes sessions by App, Date, and Delete All',
+      (tester) async {
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    const dayMs = 24 * 60 * 60 * 1000;
+    final api = FakeNotistarApi(
+      status: const ServiceStatus(
+        notificationAccessGranted: true,
+        listenerConnected: true,
+        batteryOptimizationIgnored: true,
+        keepAliveRunning: true,
+        postNotificationsGranted: true,
+        callLogGranted: true,
+        androidSdkInt: 36,
+        manufacturer: 'Google',
+        model: 'Pixel',
+      ),
+    );
+    api.fakeScreenSessions.addAll([
+      ScreenTimeSession(
+        packageName: 'com.whatsapp',
+        appName: 'WhatsApp',
+        startAt: nowMs - 10 * dayMs,
+        endAt: nowMs - 10 * dayMs + 600000,
+        durationMs: 600000,
+      ),
+      ScreenTimeSession(
+        packageName: 'com.whatsapp',
+        appName: 'WhatsApp',
+        startAt: nowMs - 120000,
+        endAt: nowMs - 60000,
+        durationMs: 60000,
+      ),
+      ScreenTimeSession(
+        packageName: 'com.instagram.android',
+        appName: 'Instagram',
+        startAt: nowMs - 300000,
+        endAt: nowMs - 180000,
+        durationMs: 120000,
+      ),
+    ]);
+    api.fakeScreenUnlocks.addAll([nowMs - 10 * dayMs, nowMs - 60000]);
+
+    await tester.pumpWidget(NotistarApp(api: api));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byTooltip('Settings'));
+    await tester.pumpAndSettle();
+
+    await tester.scrollUntilVisible(find.text('Manage screen time data'), 200);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Manage screen time data'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Screen Time Data'), findsOneWidget);
+    expect(find.text('3'), findsOneWidget);
+    expect(find.text('2'), findsNWidgets(2)); // 2 unlocks & 2 apps
+
+    // Pick WhatsApp + Older than 7d -> deletes only old WhatsApp session (1)
+    await tester.tap(find.text('Pick apps...'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('WhatsApp'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Apply (1 selected)'));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Older than 7d'));
+    await tester.pumpAndSettle();
+    expect(find.text('Delete 1 matching sessions'), findsOneWidget);
+
+    await tester.scrollUntilVisible(
+      find.text('Delete 1 matching sessions'),
+      150,
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Delete 1 matching sessions'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, 'Delete'));
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
+
+    expect(api.fakeScreenSessions.length, 2);
+
+    // Wipe remaining screen time data via Full Reset
+    await tester.scrollUntilVisible(
+      find.text('Delete All Screen Time'),
+      200,
+    );
+    await tester.ensureVisible(find.text('Delete All Screen Time'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Delete All Screen Time'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, 'Delete All'));
+    await tester.pumpAndSettle();
+
+    expect(api.fakeScreenSessions, isEmpty);
+    expect(api.fakeScreenUnlocks, isEmpty);
+  });
+
+  testWidgets(
+      '28. Quick filter No ongoing toggles off cleanly without losing selected app when default is Apps',
+      (tester) async {
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final api = FakeNotistarApi(
+      status: const ServiceStatus(
+        notificationAccessGranted: true,
+        listenerConnected: true,
+        batteryOptimizationIgnored: true,
+        keepAliveRunning: true,
+        postNotificationsGranted: true,
+        callLogGranted: true,
+        androidSdkInt: 36,
+        manufacturer: 'Google',
+        model: 'Pixel',
+      ),
+      initialRecords: [
+        NotificationRecord(
+          id: 990,
+          notificationKey: '0|com.whatsapp|990|msg|0',
+          packageName: 'com.whatsapp',
+          appName: 'WhatsApp',
+          title: 'Aarav',
+          text: 'Regular message',
+          postedAt: nowMs - 20000,
+          capturedAt: nowMs - 20000,
+          isOngoing: false,
+          isGroupSummary: false,
+          isStarred: false,
+        ),
+        NotificationRecord(
+          id: 991,
+          notificationKey: '0|com.whatsapp|991|ongoing|0',
+          packageName: 'com.whatsapp',
+          appName: 'WhatsApp',
+          title: 'WhatsApp Web',
+          text: 'WhatsApp Web is currently active',
+          postedAt: nowMs - 10000,
+          capturedAt: nowMs - 10000,
+          isOngoing: true,
+          isGroupSummary: false,
+          isStarred: false,
+        ),
+        NotificationRecord(
+          id: 992,
+          notificationKey: '0|com.instagram.android|992|msg|0',
+          packageName: 'com.instagram.android',
+          appName: 'Instagram',
+          title: 'Rhea',
+          text: 'Liked your photo',
+          postedAt: nowMs - 30000,
+          capturedAt: nowMs - 30000,
+          isOngoing: false,
+          isGroupSummary: false,
+          isStarred: false,
+        ),
+      ],
+    );
+    await api.updateSettings(
+      showNoOngoingFilter: true,
+      defaultFeedFilter: 'apps',
+    );
+
+    await tester.pumpWidget(NotistarApp(api: api));
+    await tester.pumpAndSettle();
+
+    // Default Apps view -> select WhatsApp -> shows both regular + ongoing WhatsApp items
+    await tester.tap(find.text('WhatsApp'));
+    await tester.pumpAndSettle();
+    expect(find.text('Regular message'), findsOneWidget);
+    expect(find.text('WhatsApp Web is currently active'), findsOneWidget);
+    expect(find.text('Liked your photo'), findsNothing);
+
+    // Select No ongoing -> hides WhatsApp Web ongoing while staying scoped to WhatsApp
+    await tester.tap(find.widgetWithText(ChoiceChip, 'No ongoing'));
+    await tester.pumpAndSettle();
+    expect(find.text('Regular message'), findsOneWidget);
+    expect(find.text('WhatsApp Web is currently active'), findsNothing);
+    expect(
+      tester
+          .widget<ChoiceChip>(find.widgetWithText(ChoiceChip, 'No ongoing'))
+          .selected,
+      isTrue,
+    );
+
+    // Tap No ongoing again to un-select -> reveals ongoing WhatsApp Web again while keeping WhatsApp selected
+    await tester.tap(find.widgetWithText(ChoiceChip, 'No ongoing'));
+    await tester.pumpAndSettle();
+    expect(
+      tester
+          .widget<ChoiceChip>(find.widgetWithText(ChoiceChip, 'No ongoing'))
+          .selected,
+      isFalse,
+    );
+    expect(find.text('Regular message'), findsOneWidget);
+    expect(find.text('WhatsApp Web is currently active'), findsOneWidget);
+    expect(find.text('Liked your photo'), findsNothing);
+  });
+
+  testWidgets(
+      '29. Storage Manager minimal UI opens Saved Images grid and deletes selected images',
+      (tester) async {
+    final tmpDir = Directory.systemTemp.createTempSync('notistar_saved_mgr_');
+    addTearDown(() {
+      if (tmpDir.existsSync()) tmpDir.deleteSync(recursive: true);
+    });
+    final pngBytes = Uint8List.fromList([
+      0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+      0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+      0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00,
+      0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+      0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+      0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ]);
+    final waFile = File('${tmpDir.path}/wa.png')..writeAsBytesSync(pngBytes);
+    final tgFile = File('${tmpDir.path}/tg.png')..writeAsBytesSync(pngBytes);
+
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final api = FakeNotistarApi(
+      status: const ServiceStatus(
+        notificationAccessGranted: true,
+        listenerConnected: true,
+        batteryOptimizationIgnored: true,
+        keepAliveRunning: true,
+        postNotificationsGranted: true,
+        callLogGranted: true,
+        androidSdkInt: 36,
+        manufacturer: 'Google',
+        model: 'Pixel',
+      ),
+      initialRecords: [
+        NotificationRecord(
+          id: 995,
+          packageName: 'com.whatsapp',
+          appName: 'WhatsApp',
+          title: 'Photo 1',
+          text: 'Check this',
+          postedAt: nowMs - 2000,
+          capturedAt: nowMs - 2000,
+          isOngoing: false,
+          isGroupSummary: false,
+          isStarred: false,
+          imagePath: waFile.path,
+        ),
+        NotificationRecord(
+          id: 996,
+          packageName: 'org.telegram.messenger',
+          appName: 'Telegram',
+          title: 'Sticker 2',
+          text: 'Sent a sticker',
+          postedAt: nowMs - 1000,
+          capturedAt: nowMs - 1000,
+          isOngoing: false,
+          isGroupSummary: false,
+          isStarred: false,
+          imagePath: tgFile.path,
+        ),
+      ],
+    );
+
+    await tester.pumpWidget(NotistarApp(api: api));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byTooltip('Settings'));
+    await tester.pumpAndSettle();
+    for (var i = 0; i < 3; i++) {
+      await tester.tap(find.text('DB Size'));
+      await tester.pump(const Duration(milliseconds: 80));
+    }
+    await tester.pumpAndSettle();
+
+    expect(find.text('STORAGE'), findsOneWidget);
+    expect(find.text('Manage images'), findsOneWidget);
+
+    await tester.tap(find.text('Manage images'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Saved Images (2)'), findsOneWidget);
+    expect(find.text('WhatsApp (1)'), findsOneWidget);
+    expect(find.text('Telegram (1)'), findsOneWidget);
+
+    // Long-press first grid thumbnail to select and delete just that one image
+    await tester.longPress(find.byType(Image).first);
+    await tester.pumpAndSettle();
+    expect(find.text('1 selected'), findsOneWidget);
+
+    await tester.tap(find.byTooltip('Delete selected'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, 'Delete'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Saved Images (1)'), findsOneWidget);
+    // Notification records themselves stay archived (2 notifications, 1 image left)
+    final remainingImages = await api.getSavedImageRecords();
+    expect(remainingImages.length, 1);
+  });
+
+  testWidgets(
+      'Detail sheet hides Status/Channel/Category/Storage and shows Dismissed time; Feed hides System UI tag by default and allows muting from card',
+      (WidgetTester tester) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final sysUiActive = NotificationRecord(
+      id: 201,
+      notificationKey: '0|com.android.systemui|1|null|0',
+      packageName: 'com.android.systemui',
+      appName: 'Phone System',
+      title: 'USB debugging connected',
+      text: 'Tap to turn off USB debugging',
+      postedAt: now - 120000,
+      capturedAt: now - 120000,
+      isOngoing: false,
+      isGroupSummary: false,
+      isStarred: false,
+      channelId: 'DEVELOPER',
+      category: 'sys',
+    );
+    final whatsappDismissed = NotificationRecord(
+      id: 202,
+      notificationKey: '0|com.whatsapp|2|null|101',
+      packageName: 'com.whatsapp',
+      appName: 'WhatsApp',
+      title: 'Rahul',
+      text: 'Catch up at 7?',
+      postedAt: now - 60000,
+      capturedAt: now - 60000,
+      removedAt: now - 30000,
+      isOngoing: false,
+      isGroupSummary: false,
+      isStarred: false,
+      channelId: 'messages',
+      category: 'msg',
+    );
+
+    final api = FakeNotistarApi(
+      status: const ServiceStatus(
+        notificationAccessGranted: true,
+        listenerConnected: true,
+        batteryOptimizationIgnored: true,
+        keepAliveRunning: true,
+        postNotificationsGranted: true,
+        callLogGranted: true,
+        androidSdkInt: 36,
+        manufacturer: 'Google',
+        model: 'Pixel',
+      ),
+      initialRecords: [sysUiActive, whatsappDismissed],
+    );
+    await tester.pumpWidget(NotistarApp(api: api));
+    await tester.pumpAndSettle();
+
+    // System UI badge hidden on Feed by default
+    expect(find.text('System UI'), findsNothing);
+    // Tap Phone System active card -> shows Dismissed: Active in shade
+    await tester.tap(find.text('Tap to turn off USB debugging'));
+    await tester.pumpAndSettle();
+    expect(find.text('Dismissed'), findsOneWidget);
+    expect(find.text('Active in shade'), findsOneWidget);
+    await tester.tapAt(const Offset(20, 20));
+    await tester.pumpAndSettle();
+
+    // Tap WhatsApp dismissed card -> opens detail sheet with Dismissed timestamp & hidden Status/Channel/Category/Storage
+    await tester.tap(find.text('Catch up at 7?'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Dismissed'), findsOneWidget);
+    expect(find.text('Active in shade'), findsNothing);
+    expect(find.text('Status'), findsNothing);
+    expect(find.text('Channel'), findsNothing);
+    expect(find.text('Category'), findsNothing);
+    expect(find.text('Storage'), findsNothing);
+
+    // Close detail sheet
+    await tester.tapAt(const Offset(20, 20));
+    await tester.pumpAndSettle();
+
+    // Mute WhatsApp directly from the Feed card mute button next to Star
+    await tester.tap(find.byTooltip('Mute WhatsApp'));
+    await tester.pumpAndSettle();
+    expect(api.settings.ignoredPackages.contains('com.whatsapp'), isTrue);
+    expect(find.text('Catch up at 7?'), findsNothing);
+
+    // Enable System UI tag + block capture via Muted apps & Settings -> Stop capturing apps
+    await tester.tap(find.byTooltip('Settings'));
+    await tester.pumpAndSettle();
+
+    await tester.scrollUntilVisible(
+      find.text("Show 'System UI' tag"),
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.ensureVisible(find.text("Show 'System UI' tag"));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text("Show 'System UI' tag"));
+    await tester.pumpAndSettle();
+    expect(api.settings.showSystemUiTag, isTrue);
+
+    await tester.scrollUntilVisible(
+      find.text('Muted apps (1)'),
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.ensureVisible(find.text('Muted apps (1)'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Muted apps (1)'));
+    await tester.pumpAndSettle();
+    expect(find.text("Don't save"), findsOneWidget);
+    await tester.tap(find.text("Don't save"));
+    await tester.pumpAndSettle();
+    expect(
+      api.settings.blockedCapturePackages.contains('com.whatsapp'),
+      isTrue,
+    );
+    expect(find.text('Stopped'), findsOneWidget);
+
+    // Close Muted apps sheet and test Settings -> Stop capturing apps sheet
+    await tester.tapAt(const Offset(20, 20));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('Stop capturing apps (1)'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Stop capturing apps (1)'));
+    await tester.pumpAndSettle();
+    expect(find.text('Stop Capturing Apps'), findsOneWidget);
+    await tester.tap(find.text('Phone System'));
+    await tester.pumpAndSettle();
+    expect(
+      api.settings.blockedCapturePackages.contains('com.android.systemui'),
+      isTrue,
+    );
+    await tester.tapAt(const Offset(20, 20));
+    await tester.pumpAndSettle();
+
+    // Return to Feed and confirm System UI tag is now visible
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    expect(find.text('System UI'), findsOneWidget);
+  });
+
+  testWidgets(
+      'WhatsApp msg category mentioning call keywords stays a message and delayed auto-downloaded image updates card live',
+      (WidgetTester tester) async {
+    final tmpDir = Directory.systemTemp.createTempSync('notistar_wa_media_');
+    addTearDown(() {
+      if (tmpDir.existsSync()) tmpDir.deleteSync(recursive: true);
+    });
+    final pngBytes = Uint8List.fromList([
+      0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+      0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+      0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00,
+      0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+      0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+      0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ]);
+    final downloadedImg = File('${tmpDir.path}/wa_downloaded.png')
+      ..writeAsBytesSync(pngBytes);
+
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final chatWithCallWords = NotificationRecord(
+      id: 301,
+      notificationKey: '0|com.whatsapp|10|null|100',
+      packageName: 'com.whatsapp',
+      appName: 'WhatsApp',
+      title: 'Aarav',
+      text: 'Missed call earlier? Our video call ended too soon',
+      postedAt: now - 5000,
+      capturedAt: now - 5000,
+      isOngoing: false,
+      isGroupSummary: false,
+      isStarred: false,
+      category: 'msg',
+    );
+    final pendingPhoto = NotificationRecord(
+      id: 302,
+      notificationKey: '0|com.whatsapp|11|null|100',
+      packageName: 'com.whatsapp',
+      appName: 'WhatsApp',
+      title: 'Neha',
+      text: '📷 Photo',
+      postedAt: now - 2000,
+      capturedAt: now - 2000,
+      isOngoing: false,
+      isGroupSummary: false,
+      isStarred: false,
+      category: 'msg',
+    );
+
+    expect(chatWithCallWords.isCall, isFalse);
+
+    final api = FakeNotistarApi(
+      status: const ServiceStatus(
+        notificationAccessGranted: true,
+        listenerConnected: true,
+        batteryOptimizationIgnored: true,
+        keepAliveRunning: true,
+        postNotificationsGranted: true,
+        callLogGranted: true,
+        androidSdkInt: 36,
+        manufacturer: 'Google',
+        model: 'Pixel',
+      ),
+      initialRecords: [chatWithCallWords, pendingPhoto],
+    );
+    addTearDown(api.dispose);
+
+    await tester.pumpWidget(NotistarApp(api: api));
+    await tester.pumpAndSettle();
+
+    expect(find.byType(Image), findsNothing);
+
+    // Delayed auto-download finishes and native emits notification_updated with imagePath
+    api.emitEvent({
+      'type': 'notification_updated',
+      'data': {
+        'id': 302,
+        'notificationKey': '0|com.whatsapp|11|null|100',
+        'packageName': 'com.whatsapp',
+        'appName': 'WhatsApp',
+        'title': 'Neha',
+        'text': '📷 Photo',
+        'postedAt': now - 2000,
+        'capturedAt': now - 2000,
+        'isOngoing': false,
+        'isGroupSummary': false,
+        'isStarred': false,
+        'category': 'msg',
+        'imagePath': downloadedImg.path,
+      },
+    });
+    await tester.pumpAndSettle();
+
+    expect(find.text('📷 Photo'), findsOneWidget);
+    expect(find.byType(Image), findsOneWidget);
+
+    // Switching to Calls filter hides chat messages even when text mentions "call"
+    await tester.tap(find.widgetWithText(ChoiceChip, 'Calls'));
+    await tester.pumpAndSettle();
+    expect(
+      find.text('Missed call earlier? Our video call ended too soon'),
+      findsNothing,
+    );
   });
 }

@@ -70,6 +70,24 @@ abstract class NotistarApi {
     bool includeStarred = false,
   });
   Future<int> clearSavedImages();
+  Future<List<NotificationRecord>> getSavedImageRecords({
+    String? packageName,
+    int limit = 300,
+  });
+  Future<int> deleteSavedImagesByIds(List<int> ids);
+  Future<ScreenTimeStorageBreakdown> getScreenTimeStorageBreakdown();
+  Future<ScreenTimeDeletePreview> previewDeleteScreenTime({
+    List<String>? packageNames,
+    int? fromMs,
+    int? toMs,
+    int? olderThanDays,
+  });
+  Future<int> deleteScreenTimeByFilter({
+    List<String>? packageNames,
+    int? fromMs,
+    int? toMs,
+    int? olderThanDays,
+  });
   Future<String?> saveNotificationImage(String imagePath);
   Future<String> openNotificationTarget({
     String? notificationKey,
@@ -83,7 +101,11 @@ abstract class NotistarApi {
     int? dedupWindowMs,
     String? togglePackageName,
     bool? toggleIgnored,
+    String? toggleBlockedPackageName,
+    bool? toggleBlockedCapture,
     String? defaultFeedFilter,
+    bool? showNoOngoingFilter,
+    bool? showSystemUiTag,
     String? themeMode,
   });
   Future<Uint8List?> getAppIcon(String packageName);
@@ -369,7 +391,11 @@ class MethodChannelNotistarApi implements NotistarApi {
     int? dedupWindowMs,
     String? togglePackageName,
     bool? toggleIgnored,
+    String? toggleBlockedPackageName,
+    bool? toggleBlockedCapture,
     String? defaultFeedFilter,
+    bool? showNoOngoingFilter,
+    bool? showSystemUiTag,
     String? themeMode,
   }) async {
     final args = <String, dynamic>{};
@@ -380,8 +406,18 @@ class MethodChannelNotistarApi implements NotistarApi {
       args['togglePackageName'] = togglePackageName;
       args['toggleIgnored'] = toggleIgnored;
     }
+    if (toggleBlockedPackageName != null && toggleBlockedCapture != null) {
+      args['toggleBlockedPackageName'] = toggleBlockedPackageName;
+      args['toggleBlockedCapture'] = toggleBlockedCapture;
+    }
     if (defaultFeedFilter != null) {
       args['defaultFeedFilter'] = defaultFeedFilter;
+    }
+    if (showNoOngoingFilter != null) {
+      args['showNoOngoingFilter'] = showNoOngoingFilter;
+    }
+    if (showSystemUiTag != null) {
+      args['showSystemUiTag'] = showSystemUiTag;
     }
     if (themeMode != null) {
       args['themeMode'] = themeMode;
@@ -543,6 +579,82 @@ class MethodChannelNotistarApi implements NotistarApi {
     final map = await _methodChannel
         .invokeMethod<Map<dynamic, dynamic>>('clearSavedImages');
     return (map?['removedFiles'] as num?)?.toInt() ?? 0;
+  }
+
+  @override
+  Future<List<NotificationRecord>> getSavedImageRecords({
+    String? packageName,
+    int limit = 300,
+  }) async {
+    final list = await _methodChannel.invokeMethod<List<dynamic>>(
+      'getSavedImageRecords',
+      {
+        'packageName': ?packageName,
+        'limit': limit,
+      },
+    );
+    if (list == null) return [];
+    return list
+        .whereType<Map<dynamic, dynamic>>()
+        .map(NotificationRecord.fromMap)
+        .toList();
+  }
+
+  @override
+  Future<int> deleteSavedImagesByIds(List<int> ids) async {
+    if (ids.isEmpty) return 0;
+    final res = await _methodChannel.invokeMethod<int>(
+      'deleteSavedImagesByIds',
+      {'ids': ids},
+    );
+    return res ?? 0;
+  }
+
+  @override
+  Future<ScreenTimeStorageBreakdown> getScreenTimeStorageBreakdown() async {
+    final map = await _methodChannel
+        .invokeMethod<Map<dynamic, dynamic>>('getScreenTimeStorageBreakdown');
+    if (map == null) return ScreenTimeStorageBreakdown.empty;
+    return ScreenTimeStorageBreakdown.fromMap(map);
+  }
+
+  @override
+  Future<ScreenTimeDeletePreview> previewDeleteScreenTime({
+    List<String>? packageNames,
+    int? fromMs,
+    int? toMs,
+    int? olderThanDays,
+  }) async {
+    final map = await _methodChannel.invokeMethod<Map<dynamic, dynamic>>(
+      'previewDeleteScreenTime',
+      {
+        'packageNames': ?packageNames,
+        'fromMs': ?fromMs,
+        'toMs': ?toMs,
+        'olderThanDays': ?olderThanDays,
+      },
+    );
+    if (map == null) return ScreenTimeDeletePreview.empty;
+    return ScreenTimeDeletePreview.fromMap(map);
+  }
+
+  @override
+  Future<int> deleteScreenTimeByFilter({
+    List<String>? packageNames,
+    int? fromMs,
+    int? toMs,
+    int? olderThanDays,
+  }) async {
+    final res = await _methodChannel.invokeMethod<int>(
+      'deleteScreenTimeByFilter',
+      {
+        'packageNames': ?packageNames,
+        'fromMs': ?fromMs,
+        'toMs': ?toMs,
+        'olderThanDays': ?olderThanDays,
+      },
+    );
+    return res ?? 0;
   }
 
   @override

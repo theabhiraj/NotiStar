@@ -78,8 +78,14 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   String _appsSearchQuery = '';
   bool _hideCallLogBanner = false;
 
-  String get _defaultFeedFilter =>
-      FeedSearchFilters.normalizeDefaultFilter(_settings.defaultFeedFilter);
+  String get _defaultFeedFilter {
+    final raw =
+        FeedSearchFilters.normalizeDefaultFilter(_settings.defaultFeedFilter);
+    if (raw == 'no_ongoing' && !_settings.showNoOngoingFilter) {
+      return 'all';
+    }
+    return raw;
+  }
 
   bool get _defaultShowAppsView => _defaultFeedFilter == 'apps';
 
@@ -356,8 +362,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       final stats = await statsFuture;
 
       if (!mounted) return;
+      final effectiveDefault = (!settings.showNoOngoingFilter &&
+              settings.defaultFeedFilter == 'no_ongoing')
+          ? 'all'
+          : settings.defaultFeedFilter;
       final normalizedDefault =
-          FeedSearchFilters.normalizeDefaultFilter(settings.defaultFeedFilter);
+          FeedSearchFilters.normalizeDefaultFilter(effectiveDefault);
       final shouldApplyDefault = !_hasInitializedDefaultFilter ||
           normalizedDefault != _appliedDefaultFeedFilter;
 
@@ -375,6 +385,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           _searchController.clear();
           _appsSearchController.clear();
           _appsSearchQuery = '';
+        } else if (!settings.showNoOngoingFilter &&
+            _filters.filterMode == 'no_ongoing') {
+          _filters = _filters.copyWith(filterMode: 'all');
         }
         if (!status.notificationAccessGranted) {
           _holdingOnboardingScreen = true;
@@ -1184,8 +1197,15 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       return '${formatDayHeader(range.start.millisecondsSinceEpoch)} – ${formatDayHeader(range.end.millisecondsSinceEpoch)}';
     }
 
+    final showNoOngoingChip = _settings.showNoOngoingFilter;
     final defaultKey = _defaultFeedFilter;
-    const baseOrder = ['all', 'no_ongoing', 'apps', 'calls', 'today'];
+    final baseOrder = <String>[
+      'all',
+      if (showNoOngoingChip) 'no_ongoing',
+      'apps',
+      'calls',
+      'today',
+    ];
     final orderedKeys = <String>[
       'all',
       if (defaultKey != 'all') defaultKey,
@@ -1233,10 +1253,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             label: const Text('No ongoing'),
             labelStyle: _chipLabelStyle(cs, isNoOngoing),
             selected: isNoOngoing,
-            onSelected: (_) {
+            onSelected: (val) {
               setState(() {
                 _showAppsView = false;
-                _filters = _filters.copyWith(filterMode: 'no_ongoing');
+                _filters = _filters.copyWith(
+                  filterMode: val ? 'no_ongoing' : 'all',
+                );
               });
               _loadFeed(reset: true);
             },
@@ -1267,11 +1289,14 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             labelStyle: _chipLabelStyle(cs, isCalls),
             selected: isCalls,
             onSelected: (val) {
-              if (!val && _defaultFeedFilter == 'calls') return;
               setState(() {
                 _showAppsView = false;
                 _filters = _filters.copyWith(
-                  filterMode: val ? 'calls' : _defaultFilters.filterMode,
+                  filterMode: val
+                      ? 'calls'
+                      : (_defaultFeedFilter == 'no_ongoing'
+                          ? 'no_ongoing'
+                          : 'all'),
                 );
               });
               _loadFeed(reset: true);
@@ -1683,8 +1708,15 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                           api: widget.api,
                           record: record,
                           highlightTerms: highlightTerms,
+                          showSystemUiTag: _settings.showSystemUiTag,
+                          isAppMuted:
+                              _settings.ignoredPackages.contains(record.packageName),
                           onTap: () => _openDetailSheet(record),
                           onToggleStar: () => _toggleStar(record),
+                          onMuteApp: () => _togglePackageIgnored(
+                            record.packageName,
+                            record.appName,
+                          ),
                           onLongPress: () => _copyRecord(record),
                         ),
                       ],

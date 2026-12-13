@@ -571,6 +571,59 @@ class MainActivity : FlutterActivity() {
                     res
                 }
             }
+            "getSavedImageRecords" -> {
+                val pkg = call.argument<String>("packageName")
+                val limit = (call.argument<Number>("limit")?.toInt()) ?: 300
+                runAsync(result) {
+                    NotificationDatabaseHelper.getInstance(this)
+                        .querySavedImageNotifications(packageName = pkg, limit = limit)
+                }
+            }
+            "deleteSavedImagesByIds" -> {
+                val rawIds = call.argument<List<*>>("ids")
+                val ids = rawIds?.mapNotNull { (it as? Number)?.toLong() } ?: emptyList()
+                runAsync(result) {
+                    val count = NotificationDatabaseHelper.getInstance(this)
+                        .deleteSavedImagesByIds(ids)
+                    NotistarEventBus.emitBulkRefresh()
+                    count
+                }
+            }
+            "getScreenTimeStorageBreakdown" -> {
+                runAsync(result) {
+                    NotificationDatabaseHelper.getInstance(this).getScreenTimeStorageBreakdown()
+                }
+            }
+            "previewDeleteScreenTime" -> {
+                val pkgList = call.argument<List<*>>("packageNames")?.mapNotNull { it?.toString() }
+                val fromMs = call.argument<Number>("fromMs")?.toLong()
+                val toMs = call.argument<Number>("toMs")?.toLong()
+                val olderThanDays = call.argument<Number>("olderThanDays")?.toInt()
+                runAsync(result) {
+                    NotificationDatabaseHelper.getInstance(this).previewScreenTimeDeletion(
+                        packageNames = pkgList,
+                        fromMs = fromMs,
+                        toMs = toMs,
+                        olderThanDays = olderThanDays,
+                    )
+                }
+            }
+            "deleteScreenTimeByFilter" -> {
+                val pkgList = call.argument<List<*>>("packageNames")?.mapNotNull { it?.toString() }
+                val fromMs = call.argument<Number>("fromMs")?.toLong()
+                val toMs = call.argument<Number>("toMs")?.toLong()
+                val olderThanDays = call.argument<Number>("olderThanDays")?.toInt()
+                runAsync(result) {
+                    val count = NotificationDatabaseHelper.getInstance(this).deleteScreenTimeByFilter(
+                        packageNames = pkgList,
+                        fromMs = fromMs,
+                        toMs = toMs,
+                        olderThanDays = olderThanDays,
+                    )
+                    NotistarEventBus.emitScreenTimeRefresh()
+                    count
+                }
+            }
             "saveNotificationImage" -> {
                 val path = call.argument<String>("imagePath")
                 if (path.isNullOrBlank()) {
@@ -622,6 +675,12 @@ class MainActivity : FlutterActivity() {
                 call.argument<String>("defaultFeedFilter")?.let {
                     NotistarPrefs.setDefaultFeedFilter(this, it)
                 }
+                call.argument<Boolean>("showNoOngoingFilter")?.let {
+                    NotistarPrefs.setShowNoOngoingFilter(this, it)
+                }
+                call.argument<Boolean>("showSystemUiTag")?.let {
+                    NotistarPrefs.setShowSystemUiTag(this, it)
+                }
                 call.argument<String>("themeMode")?.let {
                     NotistarPrefs.setThemeMode(this, it)
                 }
@@ -629,6 +688,11 @@ class MainActivity : FlutterActivity() {
                 val toggleIgnored = call.argument<Boolean>("toggleIgnored")
                 if (!togglePkg.isNullOrBlank() && toggleIgnored != null) {
                     NotistarPrefs.setPackageIgnored(this, togglePkg, toggleIgnored)
+                }
+                val toggleBlockedPkg = call.argument<String>("toggleBlockedPackageName")
+                val toggleBlocked = call.argument<Boolean>("toggleBlockedCapture")
+                if (!toggleBlockedPkg.isNullOrBlank() && toggleBlocked != null) {
+                    NotistarPrefs.setPackageCaptureBlocked(this, toggleBlockedPkg, toggleBlocked)
                 }
                 result.success(NotistarPrefs.toMap(this))
             }

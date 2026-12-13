@@ -338,29 +338,28 @@ class NotificationDetailSheet extends StatelessWidget {
                       if (record.imagePath != null &&
                           record.imagePath!.trim().isNotEmpty) ...[
                         const SizedBox(height: 12),
-                        Align(
-                          alignment: Alignment.centerLeft,
-                          child: Material(
-                            type: MaterialType.transparency,
-                            borderRadius: BorderRadius.circular(12),
-                            clipBehavior: Clip.antiAlias,
-                            child: InkWell(
-                              key: const ValueKey('detail_image_preview'),
-                              onTap: () => _openImageViewer(
-                                context,
-                                record.imagePath!.trim(),
+                        Material(
+                          type: MaterialType.transparency,
+                          borderRadius: BorderRadius.circular(14),
+                          clipBehavior: Clip.antiAlias,
+                          child: InkWell(
+                            key: const ValueKey('detail_image_preview'),
+                            onTap: () => _openImageViewer(
+                              context,
+                              record.imagePath!.trim(),
+                            ),
+                            child: ConstrainedBox(
+                              constraints: const BoxConstraints(
+                                minHeight: 120,
+                                maxHeight: 260,
                               ),
-                              child: ConstrainedBox(
-                                constraints: const BoxConstraints(
-                                  minWidth: 56,
-                                  minHeight: 56,
-                                  maxWidth: 88,
-                                  maxHeight: 88,
-                                ),
+                              child: SizedBox(
+                                width: double.infinity,
                                 child: Image.file(
                                   File(record.imagePath!.trim()),
                                   fit: BoxFit.contain,
-                                  errorBuilder: (_, _, _) => const SizedBox.shrink(),
+                                  errorBuilder: (_, _, _) =>
+                                      const SizedBox.shrink(),
                                 ),
                               ),
                             ),
@@ -377,62 +376,72 @@ class NotificationDetailSheet extends StatelessWidget {
                         ),
                         child: Column(
                           children: [
-                            _MetaRow(
-                              label: 'Status',
-                              value: hasRecoveredDelete
-                                  ? 'Recovered locally'
-                                  : (record.isCall
-                                      ? (record.isLiveOngoingCall
-                                          ? 'In call (Started ${formatTimeHm(record.capturedAt)})'
-                                          : (record.callDurationMs != null
-                                              ? (record.callDurationMs! >= 1000
-                                                  ? 'Ended • ${formatDurationMs(record.callDurationMs!)}'
-                                                  : 'Ended • ${formatTimeHm(record.removedAt!)}')
-                                              : 'Call recorded'))
-                                      : 'Archived locally'),
-                              valueColor: hasRecoveredDelete ||
-                                      record.isAnsweredCall ||
-                                      !record.isMissedOrUnansweredCall
-                                  ? ns.greenInk
-                                  : ns.redInk,
-                              showGreenDot: hasRecoveredDelete ||
-                                  !record.isMissedOrUnansweredCall,
-                            ),
-                            _MetaDivider(color: ns.borderHairline),
+                            // Commented out Status, Channel, Category, and Storage rows per minimal details preference:
+                            // _MetaRow(
+                            //   label: 'Status',
+                            //   value: hasRecoveredDelete
+                            //       ? 'Recovered locally'
+                            //       : (record.isCall
+                            //           ? (record.isLiveOngoingCall
+                            //               ? 'In call (Started ${formatTimeHm(record.capturedAt)})'
+                            //               : (record.callDurationMs != null
+                            //                   ? (record.callDurationMs! >= 1000
+                            //                       ? 'Ended • ${formatDurationMs(record.callDurationMs!)}'
+                            //                       : 'Ended • ${formatTimeHm(record.removedAt!)}')
+                            //                   : 'Call recorded'))
+                            //           : 'Archived locally'),
+                            //   valueColor: hasRecoveredDelete ||
+                            //           record.isAnsweredCall ||
+                            //           !record.isMissedOrUnansweredCall
+                            //       ? ns.greenInk
+                            //       : ns.redInk,
+                            //   showGreenDot: hasRecoveredDelete ||
+                            //       !record.isMissedOrUnansweredCall,
+                            // ),
+                            // _MetaDivider(color: ns.borderHairline),
                             _MetaRow(
                               label: record.isCall ? 'Started' : 'Posted',
                               value: formatFullDateTime(
                                 record.isCall ? record.capturedAt : record.postedAt,
                               ),
                             ),
-                            if (record.isAnsweredCall && record.removedAt != null) ...[
+                            if (record.isAnsweredCall &&
+                                record.removedAt != null) ...[
                               _MetaDivider(color: ns.borderHairline),
                               _MetaRow(
                                 label: 'Ended',
                                 value: formatFullDateTime(record.removedAt!),
                               ),
-                            ],
-                            if (record.channelId != null &&
-                                record.channelId!.isNotEmpty) ...[
+                            ] else ...[
                               _MetaDivider(color: ns.borderHairline),
                               _MetaRow(
-                                label: 'Channel',
-                                value: record.channelId!,
+                                label: 'Dismissed',
+                                value: record.removedAt != null
+                                    ? formatFullDateTime(record.removedAt!)
+                                    : 'Active in shade',
                               ),
                             ],
-                            if (record.category != null &&
-                                record.category!.isNotEmpty) ...[
-                              _MetaDivider(color: ns.borderHairline),
-                              _MetaRow(
-                                label: 'Category',
-                                value: record.category!,
-                              ),
-                            ],
-                            _MetaDivider(color: ns.borderHairline),
-                            const _MetaRow(
-                              label: 'Storage',
-                              value: 'On-device SQLite',
-                            ),
+                            // if (record.channelId != null &&
+                            //     record.channelId!.isNotEmpty) ...[
+                            //   _MetaDivider(color: ns.borderHairline),
+                            //   _MetaRow(
+                            //     label: 'Channel',
+                            //     value: record.channelId!,
+                            //   ),
+                            // ],
+                            // if (record.category != null &&
+                            //     record.category!.isNotEmpty) ...[
+                            //   _MetaDivider(color: ns.borderHairline),
+                            //   _MetaRow(
+                            //     label: 'Category',
+                            //     value: record.category!,
+                            //   ),
+                            // ],
+                            // _MetaDivider(color: ns.borderHairline),
+                            // const _MetaRow(
+                            //   label: 'Storage',
+                            //   value: 'On-device SQLite',
+                            // ),
                           ],
                         ),
                       ),
@@ -741,7 +750,9 @@ class _MetaRow extends StatelessWidget {
   const _MetaRow({
     required this.label,
     required this.value,
+    // ignore: unused_element_parameter
     this.valueColor,
+    // ignore: unused_element_parameter
     this.showGreenDot = false,
   });
 

@@ -8,6 +8,8 @@ import android.database.sqlite.SQLiteOpenHelper
 import android.util.JsonReader
 import android.util.JsonToken
 import android.util.JsonWriter
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
@@ -69,6 +71,19 @@ class NotificationDatabaseHelper private constructor(context: Context) :
             """.trimIndent()
         )
         createScreenTimeTables(db)
+        createThreadSnapshotsTable(db)
+    }
+
+    private fun createThreadSnapshotsTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS $TABLE_THREAD_SNAPSHOTS (
+                $COL_NOTIFICATION_KEY TEXT PRIMARY KEY,
+                $COL_SNAPSHOT_JSON TEXT NOT NULL,
+                $COL_UPDATED_AT INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
     }
 
     private fun createScreenTimeTables(db: SQLiteDatabase) {
@@ -135,6 +150,338 @@ class NotificationDatabaseHelper private constructor(context: Context) :
         if (oldVersion < 8) {
             db.execSQL("ALTER TABLE $TABLE_NOTIFICATIONS ADD COLUMN $COL_ACTION_URI TEXT")
         }
+        if (oldVersion < 9) {
+            createThreadSnapshotsTable(db)
+        }
+    }
+
+    data class ThreadMessageInput(
+        val signature: String,
+        val sender: String?,
+        val text: String,
+        val formattedBody: String,
+        val timeMs: Long,
+        val isSelf: Boolean,
+        val hasMediaHint: Boolean,
+        val localIndex: Int,
+    )
+
+    data class StoredSnapshotEntry(
+        val sig: String,
+        val txt: String,
+        val fmt: String,
+        val ts: Long,
+        val rowId: Long,
+        val hasImg: Boolean,
+    )
+
+    data class ThreadDeltaPlan(
+        val newEntries: List<ThreadNewEntry>,
+        val mediaPatchCandidates: List<ThreadMediaPatchCandidate>,
+    )
+
+    data class ThreadNewEntry(
+        val input: ThreadMessageInput,
+        val replacedOriginalText: String?,
+        val replacedOriginalImagePath: String?,
+    )
+
+    data class ThreadMediaPatchCandidate(
+        val input: ThreadMessageInput,
+        val targetRowId: Long,
+    )
+
+    @Synchronized
+    fun planMessagingThreadDelta(
+        notificationKey: String,
+        packageName: String,
+        currInputs: List<ThreadMessageInput>,
+    ): ThreadDeltaPlan {
+        if (currInputs.isEmpty()) {
+            return ThreadDeltaPlan(emptyList(), emptyList())
+        }
+        val db = writableDatabase
+        val prevEntries = loadThreadSnapshot(db, notificationKey).toMutableList()
+        if (prevEntries.isEmpty()) {
+            val newEntries = currInputs.map { ThreadNewEntry(it, null, null) }
+            return ThreadDeltaPlan(newEntries, emptyList())
+        }
+
+        val prevUsed = BooleanArray(prevEntries.size)
+        val matchedPrevIdx = IntArray(currInputs.size) { -1 }
+
+        // Sequential greedy alignment: each prior entry can be consumed once.
+        var searchStart = 0
+        for (cIdx in currInputs.indices) {
+            val curr = currInputs[cIdx]
+            var foundIdx = -1
+            for (pIdx in searchStart until prevEntries.size) {
+                if (prevUsed[pIdx]) continue
+                if (entriesMatch(prevEntries[pIdx], curr)) {
+                    foundIdx = pIdx
+                    break
+                }
+            }
+            if (foundIdx < 0) {
+                for (pIdx in 0 until searchStart) {
+                    if (prevUsed[pIdx]) continue
+                    if (entriesMatch(prevEntries[pIdx], curr)) {
+                        foundIdx = pIdx
+                        break
+                    }
+                }
+            }
+            if (foundIdx >= 0) {
+                prevUsed[foundIdx] = true
+                matchedPrevIdx[cIdx] = foundIdx
+                searchStart = foundIdx + 1
+            }
+        }
+
+        val mediaPatches = mutableListOf<ThreadMediaPatchCandidate>()
+        for (cIdx in currInputs.indices) {
+            val pIdx = matchedPrevIdx[cIdx]
+            if (pIdx >= 0) {
+                val prev = prevEntries[pIdx]
+                val curr = currInputs[cIdx]
+                if (!prev.hasImg && curr.hasMediaHint && prev.rowId > 0L) {
+                    mediaPatches.add(ThreadMediaPatchCandidate(curr, prev.rowId))
+                }
+            }
+        }
+
+        // Only treat items strictly AFTER the last matched existing item OR explicit delete replacements
+        // as new notifications, so rolling head trims/duplicates never re-trigger old cards.
+        val lastMatchedCurrIdx = matchedPrevIdx.indexOfLast { it >= 0 }
+        val newEntries = mutableListOf<ThreadNewEntry>()
+
+        for (cIdx in currInputs.indices) {
+            if (matchedPrevIdx[cIdx] >= 0) continue
+            val curr = currInputs[cIdx]
+            val explicitDelete = isExplicitDeletedPhrase(curr.text) || isExplicitDeletedPhrase(curr.formattedBody)
+            if (cIdx <= lastMatchedCurrIdx && !explicitDelete) {
+                // Head item shifted/edited without being a new tail message or explicit delete
+                continue
+            }
+
+            var replacedText: String? = null
+            var replacedImagePath: String? = null
+            if (explicitDelete) {
+                val replacedPrev = findReplacedSnapshotEntry(
+                    prevEntries = prevEntries,
+                    prevUsed = prevUsed,
+                    matchedPrevIdx = matchedPrevIdx,
+                    currIdx = cIdx,
+                    currTimeMs = curr.timeMs,
+                    currSender = curr.sender,
+                )
+                if (replacedPrev != null) {
+                    replacedText = replacedPrev.fmt.ifBlank { replacedPrev.txt }
+                    if (replacedPrev.rowId > 0L) {
+                        replacedImagePath = getImagePathByRowId(db, replacedPrev.rowId)
+                    }
+                    // Consume the replaced entry so a second delete won't reuse it
+                    val idx = prevEntries.indexOf(replacedPrev)
+                    if (idx >= 0) prevUsed[idx] = true
+                }
+            }
+
+            newEntries.add(
+                ThreadNewEntry(
+                    input = curr,
+                    replacedOriginalText = replacedText,
+                    replacedOriginalImagePath = replacedImagePath,
+                )
+            )
+        }
+
+        return ThreadDeltaPlan(newEntries, mediaPatches)
+    }
+
+    @Synchronized
+    fun commitMessagingThreadSnapshot(
+        notificationKey: String,
+        currInputs: List<ThreadMessageInput>,
+        insertedRowInfo: Map<Int, Pair<Long, Boolean>>,
+        patchedRowIds: Set<Long>,
+        nowMs: Long,
+    ) {
+        val db = writableDatabase
+        val prevEntries = loadThreadSnapshot(db, notificationKey)
+        val prevBySig = HashMap<String, MutableList<StoredSnapshotEntry>>()
+        for (p in prevEntries) {
+            prevBySig.getOrPut(p.sig) { mutableListOf() }.add(p)
+        }
+
+        val arr = JSONArray()
+        for (curr in currInputs) {
+            val inserted = insertedRowInfo[curr.localIndex]
+            val existingQueue = prevBySig[curr.signature]
+            val prevMatch = if (!existingQueue.isNullOrEmpty()) existingQueue.removeAt(0) else null
+            val rowId = inserted?.first ?: prevMatch?.rowId ?: 0L
+            val hasImg = inserted?.second ?: ((prevMatch?.hasImg == true) || (rowId > 0L && patchedRowIds.contains(rowId)))
+
+            val obj = JSONObject().apply {
+                put("sig", curr.signature)
+                put("txt", curr.text)
+                put("fmt", curr.formattedBody)
+                put("ts", curr.timeMs)
+                put("rowId", rowId)
+                put("hasImg", hasImg)
+            }
+            arr.put(obj)
+        }
+
+        val cv = ContentValues().apply {
+            put(COL_NOTIFICATION_KEY, notificationKey)
+            put(COL_SNAPSHOT_JSON, arr.toString())
+            put(COL_UPDATED_AT, nowMs)
+        }
+        db.insertWithOnConflict(TABLE_THREAD_SNAPSHOTS, null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    @Synchronized
+    fun patchNotificationImage(
+        rowId: Long,
+        imagePath: String,
+        contentHash: String? = null,
+    ): Map<String, Any?>? {
+        if (rowId <= 0L || imagePath.isBlank()) return null
+        val db = writableDatabase
+        val patch = ContentValues().apply {
+            put(COL_IMAGE_PATH, imagePath)
+            if (!contentHash.isNullOrBlank()) {
+                put(COL_CONTENT_HASH, contentHash)
+            }
+        }
+        val updated = db.update(TABLE_NOTIFICATIONS, patch, "$COL_ID = ? AND ($COL_IMAGE_PATH IS NULL OR $COL_IMAGE_PATH = '')", arrayOf(rowId.toString()))
+        if (updated <= 0) return null
+        return queryNotificationById(db, rowId)
+    }
+
+    private fun queryNotificationById(db: SQLiteDatabase, rowId: Long): Map<String, Any?>? {
+        db.rawQuery(
+            """
+            SELECT $COL_ID, $COL_NOTIFICATION_KEY, $COL_PACKAGE_NAME, $COL_APP_NAME,
+                   $COL_TITLE, $COL_TEXT, $COL_BIG_TEXT, $COL_SUB_TEXT, $COL_SUMMARY_TEXT,
+                   $COL_CONVERSATION_TITLE, $COL_CATEGORY, $COL_CHANNEL_ID, $COL_POSTED_AT,
+                   $COL_CAPTURED_AT, $COL_REMOVED_AT, $COL_IS_ONGOING, $COL_IS_GROUP_SUMMARY,
+                   $COL_IS_STARRED, $COL_IS_DELETED_NOTICE, $COL_DELETED_ORIGINAL_TEXT,
+                   $COL_IMAGE_PATH, $COL_ACTION_URI
+            FROM $TABLE_NOTIFICATIONS
+            WHERE $COL_ID = ?
+            LIMIT 1
+            """.trimIndent(),
+            arrayOf(rowId.toString())
+        ).use { cursor ->
+            if (cursor.moveToFirst()) return cursorToMap(cursor)
+        }
+        return null
+    }
+
+    private fun getImagePathByRowId(db: SQLiteDatabase, rowId: Long): String? {
+        db.rawQuery(
+            "SELECT $COL_IMAGE_PATH FROM $TABLE_NOTIFICATIONS WHERE $COL_ID = ? LIMIT 1",
+            arrayOf(rowId.toString())
+        ).use { cursor ->
+            if (cursor.moveToFirst()) {
+                return cursor.getStringOrNull(0)?.takeIf { it.isNotBlank() }
+            }
+        }
+        return null
+    }
+
+    private fun loadThreadSnapshot(db: SQLiteDatabase, notificationKey: String): List<StoredSnapshotEntry> {
+        val raw = db.rawQuery(
+            "SELECT $COL_SNAPSHOT_JSON FROM $TABLE_THREAD_SNAPSHOTS WHERE $COL_NOTIFICATION_KEY = ? LIMIT 1",
+            arrayOf(notificationKey)
+        ).use { cursor ->
+            if (cursor.moveToFirst()) cursor.getStringOrNull(0) else null
+        } ?: return emptyList()
+
+        return try {
+            val arr = JSONArray(raw)
+            val list = ArrayList<StoredSnapshotEntry>(arr.length())
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                list.add(
+                    StoredSnapshotEntry(
+                        sig = obj.optString("sig"),
+                        txt = obj.optString("txt"),
+                        fmt = obj.optString("fmt"),
+                        ts = obj.optLong("ts", 0L),
+                        rowId = obj.optLong("rowId", 0L),
+                        hasImg = obj.optBoolean("hasImg", false),
+                    )
+                )
+            }
+            list
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun entriesMatch(prev: StoredSnapshotEntry, curr: ThreadMessageInput): Boolean {
+        if (prev.sig == curr.signature) return true
+        if (curr.tsMatchSafe(prev.ts) && prev.txt == curr.text) return true
+        return false
+    }
+
+    private fun ThreadMessageInput.tsMatchSafe(prevTs: Long): Boolean {
+        return timeMs > 0L && prevTs > 0L && timeMs == prevTs
+    }
+
+    private fun findReplacedSnapshotEntry(
+        prevEntries: List<StoredSnapshotEntry>,
+        prevUsed: BooleanArray,
+        matchedPrevIdx: IntArray,
+        currIdx: Int,
+        currTimeMs: Long,
+        currSender: String?,
+    ): StoredSnapshotEntry? {
+        // 1. Exact original timestamp match among unconsumed non-deleted previous items
+        if (currTimeMs > 0L) {
+            for (pIdx in prevEntries.indices) {
+                if (prevUsed[pIdx]) continue
+                val p = prevEntries[pIdx]
+                if (p.ts == currTimeMs && !isExplicitDeletedPhrase(p.txt)) {
+                    return p
+                }
+            }
+        }
+        // 2. Positional bounding between neighboring matched items
+        var leftBound = -1
+        for (i in currIdx - 1 downTo 0) {
+            if (matchedPrevIdx[i] >= 0) {
+                leftBound = matchedPrevIdx[i]
+                break
+            }
+        }
+        var rightBound = prevEntries.size
+        for (i in currIdx + 1 until matchedPrevIdx.size) {
+            if (matchedPrevIdx[i] >= 0) {
+                rightBound = matchedPrevIdx[i]
+                break
+            }
+        }
+        val senderPrefix = currSender?.trim()?.takeIf { it.isNotEmpty() }?.let { "$it:" }
+        for (pIdx in (leftBound + 1) until rightBound) {
+            if (prevUsed[pIdx]) continue
+            val p = prevEntries[pIdx]
+            if (isExplicitDeletedPhrase(p.txt)) continue
+            if (senderPrefix == null || p.fmt.startsWith(senderPrefix, ignoreCase = true) || !p.fmt.contains(":")) {
+                return p
+            }
+        }
+        // 3. Fallback to most recent unconsumed non-deleted item in this notification snapshot
+        for (pIdx in prevEntries.indices.reversed()) {
+            if (prevUsed[pIdx]) continue
+            val p = prevEntries[pIdx]
+            if (!isExplicitDeletedPhrase(p.txt)) {
+                return p
+            }
+        }
+        return null
     }
 
     @Synchronized
@@ -159,6 +506,9 @@ class NotificationDatabaseHelper private constructor(context: Context) :
         imagePathProvider: (() -> String?)? = null,
         isInitialSync: Boolean = false,
         actionUri: String? = null,
+        preRecoveredDeletedText: String? = null,
+        preRecoveredImagePath: String? = null,
+        onExistingUpdated: ((Map<String, Any?>) -> Unit)? = null,
     ): Map<String, Any?>? {
         val db = writableDatabase
 
@@ -216,6 +566,9 @@ class NotificationDatabaseHelper private constructor(context: Context) :
                         }
                         if (patch.size() > 0) {
                             db.update(TABLE_NOTIFICATIONS, patch, "$COL_ID = ?", arrayOf(existingId.toString()))
+                            if (onExistingUpdated != null) {
+                                queryNotificationById(db, existingId)?.let(onExistingUpdated)
+                            }
                         }
                         return null
                     }
@@ -248,7 +601,7 @@ class NotificationDatabaseHelper private constructor(context: Context) :
             }
         }
 
-        val (isDeletedNotice, deletedOriginalText, recoveredImagePath) = detectDeletedMessage(
+        val (isDeletedNotice, detectedOriginalText, detectedImagePath) = detectDeletedMessage(
             db = db,
             notificationKey = notificationKey,
             packageName = packageName,
@@ -257,6 +610,8 @@ class NotificationDatabaseHelper private constructor(context: Context) :
             bigText = bigText,
             capturedAt = capturedAt,
         )
+        val deletedOriginalText = preRecoveredDeletedText?.takeIf { it.isNotBlank() } ?: detectedOriginalText
+        val recoveredImagePath = preRecoveredImagePath?.takeIf { it.isNotBlank() } ?: detectedImagePath
 
         val resolvedImagePath = imagePathProvider?.invoke()?.takeIf { it.isNotBlank() }
             ?: recoveredImagePath?.takeIf { it.isNotBlank() }
@@ -346,72 +701,73 @@ class NotificationDatabaseHelper private constructor(context: Context) :
 
         if (explicitDelete) {
             val cutoff = capturedAt - (24L * 60L * 60L * 1000L)
-            val querySql: String
-            val queryArgs: Array<String>
-            if (!notificationKey.isNullOrEmpty() && !title.isNullOrBlank()) {
-                querySql = """
-                    SELECT $COL_TEXT, $COL_BIG_TEXT, $COL_IMAGE_PATH FROM $TABLE_NOTIFICATIONS
-                    WHERE $COL_PACKAGE_NAME = ?
-                      AND ($COL_NOTIFICATION_KEY = ? OR $COL_TITLE = ?)
-                      AND $COL_IS_DELETED_NOTICE = 0
-                      AND $COL_CAPTURED_AT >= ?
-                    ORDER BY $COL_CAPTURED_AT DESC, $COL_ID DESC
-                    LIMIT 5
-                """.trimIndent()
-                queryArgs = arrayOf(packageName, notificationKey, title, cutoff.toString())
-            } else if (!notificationKey.isNullOrEmpty()) {
-                querySql = """
-                    SELECT $COL_TEXT, $COL_BIG_TEXT, $COL_IMAGE_PATH FROM $TABLE_NOTIFICATIONS
-                    WHERE $COL_PACKAGE_NAME = ?
-                      AND $COL_NOTIFICATION_KEY = ?
-                      AND $COL_IS_DELETED_NOTICE = 0
-                      AND $COL_CAPTURED_AT >= ?
-                    ORDER BY $COL_CAPTURED_AT DESC, $COL_ID DESC
-                    LIMIT 5
-                """.trimIndent()
-                queryArgs = arrayOf(packageName, notificationKey, cutoff.toString())
-            } else if (!title.isNullOrBlank()) {
-                querySql = """
-                    SELECT $COL_TEXT, $COL_BIG_TEXT, $COL_IMAGE_PATH FROM $TABLE_NOTIFICATIONS
-                    WHERE $COL_PACKAGE_NAME = ?
-                      AND $COL_TITLE = ?
-                      AND $COL_IS_DELETED_NOTICE = 0
-                      AND $COL_CAPTURED_AT >= ?
-                    ORDER BY $COL_CAPTURED_AT DESC, $COL_ID DESC
-                    LIMIT 5
-                """.trimIndent()
-                queryArgs = arrayOf(packageName, title, cutoff.toString())
-            } else {
+            val queries = mutableListOf<Pair<String, Array<String>>>()
+            if (!notificationKey.isNullOrEmpty()) {
+                queries.add(
+                    """
+                        SELECT $COL_TEXT, $COL_BIG_TEXT, $COL_IMAGE_PATH FROM $TABLE_NOTIFICATIONS
+                        WHERE $COL_PACKAGE_NAME = ?
+                          AND $COL_NOTIFICATION_KEY = ?
+                          AND $COL_IS_DELETED_NOTICE = 0
+                          AND $COL_CAPTURED_AT >= ?
+                        ORDER BY $COL_CAPTURED_AT DESC, $COL_ID DESC
+                        LIMIT 10
+                    """.trimIndent() to arrayOf(packageName, notificationKey, cutoff.toString())
+                )
+            }
+            val cleanTitle = title?.trim()?.takeIf { it.isNotEmpty() && !it.equals("WhatsApp", ignoreCase = true) }
+            if (cleanTitle != null) {
+                queries.add(
+                    """
+                        SELECT $COL_TEXT, $COL_BIG_TEXT, $COL_IMAGE_PATH FROM $TABLE_NOTIFICATIONS
+                        WHERE $COL_PACKAGE_NAME = ?
+                          AND $COL_TITLE = ?
+                          AND $COL_IS_DELETED_NOTICE = 0
+                          AND $COL_CAPTURED_AT >= ?
+                        ORDER BY $COL_CAPTURED_AT DESC, $COL_ID DESC
+                        LIMIT 5
+                    """.trimIndent() to arrayOf(packageName, cleanTitle, cutoff.toString())
+                )
+            }
+            if (queries.isEmpty()) {
                 return Triple(true, null, null)
             }
 
-            db.rawQuery(querySql, queryArgs).use { cursor ->
-                while (cursor.moveToNext()) {
-                    val prevText = cursor.getStringOrNull(0)
-                    val prevBig = cursor.getStringOrNull(1)
-                    val prevImg = cursor.getStringOrNull(2)
-                    val prevBody = prevBig?.trim()?.takeIf { it.isNotEmpty() }
-                        ?: prevText?.trim()?.takeIf { it.isNotEmpty() }
-                        ?: continue
-                    if (isExplicitDeletedPhrase(prevBody)) continue
+            for ((querySql, queryArgs) in queries) {
+                db.rawQuery(querySql, queryArgs).use { cursor ->
+                    while (cursor.moveToNext()) {
+                        val prevText = cursor.getStringOrNull(0)
+                        val prevBig = cursor.getStringOrNull(1)
+                        val prevImg = cursor.getStringOrNull(2)
+                        val prevBody = prevBig?.trim()?.takeIf { it.isNotEmpty() }
+                            ?: prevText?.trim()?.takeIf { it.isNotEmpty() }
+                            ?: continue
+                        if (isExplicitDeletedPhrase(prevBody)) continue
 
-                    val prevLines = prevBody.lines().map { it.trim() }.filter { it.isNotEmpty() }
-                    val diffLines = prevLines.filter { line ->
-                        !newLines.contains(line) && !isExplicitDeletedPhrase(line)
+                        val prevLines = prevBody.lines().map { it.trim() }.filter { it.isNotEmpty() }
+                        val diffLines = prevLines.filter { line ->
+                            !newLines.contains(line) && !isExplicitDeletedPhrase(line)
+                        }
+                        val recovered = if (diffLines.isNotEmpty()) {
+                            diffLines.joinToString("\n")
+                        } else {
+                            prevBody
+                        }
+                        return Triple(true, recovered, prevImg)
                     }
-                    val recovered = if (diffLines.isNotEmpty()) {
-                        diffLines.joinToString("\n")
-                    } else {
-                        prevBody
-                    }
-                    return Triple(true, recovered, prevImg)
                 }
             }
             return Triple(true, null, null)
         }
 
-        // Silent unsent detection (e.g. Telegram removing a line from active unread notification)
-        if (!notificationKey.isNullOrEmpty() && newLines.isNotEmpty()) {
+        // Silent unsent detection (for apps like Telegram that quietly drop an unread line;
+        // skipped for WhatsApp because WhatsApp trims rolling notification buffers cleanly and
+        // posts explicit "This message was deleted" alerts for deletions).
+        if (packageName != "com.whatsapp" &&
+            packageName != "com.whatsapp.w4b" &&
+            !notificationKey.isNullOrEmpty() &&
+            newLines.isNotEmpty()
+        ) {
             val cutoff = capturedAt - (12L * 60L * 60L * 1000L)
             db.rawQuery(
                 """
@@ -645,6 +1001,7 @@ class NotificationDatabaseHelper private constructor(context: Context) :
             """.trimIndent(),
             arrayOf<Any>(removedAt, notificationKey)
         )
+        db.delete(TABLE_THREAD_SNAPSHOTS, "$COL_NOTIFICATION_KEY = ?", arrayOf(notificationKey))
     }
 
     @Synchronized
@@ -1478,6 +1835,304 @@ class NotificationDatabaseHelper private constructor(context: Context) :
         return null
     }
 
+    fun getScreenTimeStorageBreakdown(): Map<String, Any?> {
+        val db = readableDatabase
+        var sessionCount = 0
+        var totalDurationMs = 0L
+        var earliestAt: Long? = null
+        var latestAt: Long? = null
+        db.rawQuery(
+            """
+            SELECT COUNT(*),
+                   COALESCE(SUM($COL_DURATION_MS), 0),
+                   MIN($COL_START_AT),
+                   MAX($COL_END_AT)
+            FROM $TABLE_SCREEN_SESSIONS
+            """.trimIndent(),
+            null
+        ).use { cursor ->
+            if (cursor.moveToFirst()) {
+                sessionCount = cursor.getInt(0)
+                totalDurationMs = cursor.getLong(1)
+                if (!cursor.isNull(2)) earliestAt = cursor.getLong(2)
+                if (!cursor.isNull(3)) latestAt = cursor.getLong(3)
+            }
+        }
+
+        var unlockCount = 0
+        db.rawQuery(
+            "SELECT COUNT(*), MIN($COL_UNLOCKED_AT), MAX($COL_UNLOCKED_AT) FROM $TABLE_SCREEN_UNLOCKS",
+            null
+        ).use { cursor ->
+            if (cursor.moveToFirst()) {
+                unlockCount = cursor.getInt(0)
+                if (!cursor.isNull(1)) {
+                    val uMin = cursor.getLong(1)
+                    earliestAt = earliestAt?.let { minOf(it, uMin) } ?: uMin
+                }
+                if (!cursor.isNull(2)) {
+                    val uMax = cursor.getLong(2)
+                    latestAt = latestAt?.let { maxOf(it, uMax) } ?: uMax
+                }
+            }
+        }
+
+        val apps = ArrayList<Map<String, Any?>>()
+        db.rawQuery(
+            """
+            SELECT $COL_PACKAGE_NAME,
+                   MAX($COL_APP_NAME) AS app_name,
+                   COUNT(*) AS session_count,
+                   COALESCE(SUM($COL_DURATION_MS), 0) AS total_ms,
+                   MAX($COL_END_AT) AS latest_at
+            FROM $TABLE_SCREEN_SESSIONS
+            GROUP BY $COL_PACKAGE_NAME
+            ORDER BY total_ms DESC, session_count DESC
+            """.trimIndent(),
+            null
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                apps.add(
+                    mapOf(
+                        "packageName" to cursor.getString(0),
+                        "appName" to cursor.getString(1),
+                        "sessionCount" to cursor.getInt(2),
+                        "durationMs" to cursor.getLong(3),
+                        "latestAt" to cursor.getLong(4),
+                    )
+                )
+            }
+        }
+
+        return mapOf(
+            "sessionCount" to sessionCount,
+            "unlockCount" to unlockCount,
+            "totalDurationMs" to totalDurationMs,
+            "earliestAt" to earliestAt,
+            "latestAt" to latestAt,
+            "apps" to apps,
+        )
+    }
+
+    private fun resolveScreenTimeRange(
+        fromMs: Long?,
+        toMs: Long?,
+        olderThanDays: Int?,
+        nowMs: Long,
+    ): Pair<Long?, Long?> {
+        if (olderThanDays != null && olderThanDays > 0) {
+            val cutoff = nowMs - (olderThanDays.toLong() * 24L * 60L * 60L * 1000L)
+            return null to cutoff
+        }
+        return fromMs to toMs
+    }
+
+    fun previewScreenTimeDeletion(
+        packageNames: List<String>?,
+        fromMs: Long?,
+        toMs: Long?,
+        olderThanDays: Int?,
+    ): Map<String, Any?> {
+        val db = readableDatabase
+        val nowMs = System.currentTimeMillis()
+        val (rangeStart, rangeEnd) = resolveScreenTimeRange(fromMs, toMs, olderThanDays, nowMs)
+        val effFrom = rangeStart ?: Long.MIN_VALUE
+        val effTo = rangeEnd ?: Long.MAX_VALUE
+
+        val cleanPkgs = packageNames?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
+        val clauses = mutableListOf<String>()
+        val args = mutableListOf<String>()
+        if (cleanPkgs.isNotEmpty()) {
+            val placeholders = cleanPkgs.joinToString(",") { "?" }
+            clauses.add("$COL_PACKAGE_NAME IN ($placeholders)")
+            args.addAll(cleanPkgs)
+        }
+        if (rangeStart != null) {
+            clauses.add("$COL_END_AT >= ?")
+            args.add(effFrom.toString())
+        }
+        if (rangeEnd != null) {
+            clauses.add("$COL_START_AT <= ?")
+            args.add(effTo.toString())
+        }
+        val whereSql = if (clauses.isEmpty()) "" else "WHERE ${clauses.joinToString(" AND ")}"
+
+        var sessionCount = 0
+        var totalDurationMs = 0L
+        db.rawQuery(
+            "SELECT $COL_START_AT, $COL_END_AT FROM $TABLE_SCREEN_SESSIONS $whereSql",
+            args.toTypedArray()
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                val s = cursor.getLong(0)
+                val e = cursor.getLong(1)
+                val clipStart = maxOf(s, effFrom)
+                val clipEnd = minOf(e, effTo)
+                if (clipEnd > clipStart) {
+                    sessionCount++
+                    totalDurationMs += (clipEnd - clipStart)
+                }
+            }
+        }
+
+        var unlockCount = 0
+        if (cleanPkgs.isEmpty()) {
+            val uClauses = mutableListOf<String>()
+            val uArgs = mutableListOf<String>()
+            if (rangeStart != null) {
+                uClauses.add("$COL_UNLOCKED_AT >= ?")
+                uArgs.add(effFrom.toString())
+            }
+            if (rangeEnd != null) {
+                uClauses.add("$COL_UNLOCKED_AT <= ?")
+                uArgs.add(effTo.toString())
+            }
+            val uWhere = if (uClauses.isEmpty()) "" else "WHERE ${uClauses.joinToString(" AND ")}"
+            db.rawQuery("SELECT COUNT(*) FROM $TABLE_SCREEN_UNLOCKS $uWhere", uArgs.toTypedArray())
+                .use { cursor ->
+                    if (cursor.moveToFirst()) unlockCount = cursor.getInt(0)
+                }
+        }
+
+        return mapOf(
+            "sessionCount" to sessionCount,
+            "unlockCount" to unlockCount,
+            "totalDurationMs" to totalDurationMs,
+        )
+    }
+
+    @Synchronized
+    fun deleteScreenTimeByFilter(
+        packageNames: List<String>?,
+        fromMs: Long?,
+        toMs: Long?,
+        olderThanDays: Int?,
+    ): Int {
+        val db = writableDatabase
+        val nowMs = System.currentTimeMillis()
+        val cleanPkgs = packageNames?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
+        val (rangeStart, rangeEnd) = resolveScreenTimeRange(fromMs, toMs, olderThanDays, nowMs)
+
+        // Full Screen Time wipe: clear all sessions & unlocks and advance watermark so
+        // recent UsageEvents won't resurrect wiped history.
+        if (cleanPkgs.isEmpty() && rangeStart == null && rangeEnd == null) {
+            var removed = 0
+            db.beginTransaction()
+            try {
+                removed += db.delete(TABLE_SCREEN_SESSIONS, null, null)
+                removed += db.delete(TABLE_SCREEN_UNLOCKS, null, null)
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
+            NotistarPrefs.markAllScreenTimeDeleted(appContext, nowMs)
+            return removed
+        }
+
+        val effFrom = rangeStart ?: 0L
+        val effTo = rangeEnd ?: nowMs
+        val clauses = mutableListOf<String>()
+        val args = mutableListOf<String>()
+        if (cleanPkgs.isNotEmpty()) {
+            val placeholders = cleanPkgs.joinToString(",") { "?" }
+            clauses.add("$COL_PACKAGE_NAME IN ($placeholders)")
+            args.addAll(cleanPkgs)
+        }
+        if (rangeStart != null) {
+            clauses.add("$COL_END_AT >= ?")
+            args.add(effFrom.toString())
+        }
+        if (rangeEnd != null) {
+            clauses.add("$COL_START_AT <= ?")
+            args.add(effTo.toString())
+        }
+        val whereSql = if (clauses.isEmpty()) "" else "WHERE ${clauses.joinToString(" AND ")}"
+
+        var modified = 0
+        val toTrim = mutableListOf<Pair<Long, ScreenSessionRecord>>()
+        val toDeleteIds = mutableListOf<Long>()
+
+        db.rawQuery(
+            "SELECT $COL_ID, $COL_PACKAGE_NAME, $COL_APP_NAME, $COL_START_AT, $COL_END_AT FROM $TABLE_SCREEN_SESSIONS $whereSql",
+            args.toTypedArray()
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                val id = cursor.getLong(0)
+                val pkg = cursor.getString(1)
+                val appName = cursor.getString(2)
+                val s = cursor.getLong(3)
+                val e = cursor.getLong(4)
+                toDeleteIds.add(id)
+                if (s < effFrom && (effFrom - s) >= 1000L) {
+                    toTrim.add(id to ScreenSessionRecord(pkg, appName, s, effFrom, effFrom - s))
+                }
+                if (e > effTo && (e - effTo) >= 1000L) {
+                    toTrim.add(id to ScreenSessionRecord(pkg, appName, effTo + 1L, e, e - (effTo + 1L)))
+                }
+            }
+        }
+
+        db.beginTransaction()
+        try {
+            if (toDeleteIds.isNotEmpty()) {
+                val batchSize = 400
+                var i = 0
+                while (i < toDeleteIds.size) {
+                    val end = minOf(i + batchSize, toDeleteIds.size)
+                    val slice = toDeleteIds.subList(i, end)
+                    val ph = slice.joinToString(",") { "?" }
+                    modified += db.delete(
+                        TABLE_SCREEN_SESSIONS,
+                        "$COL_ID IN ($ph)",
+                        slice.map { it.toString() }.toTypedArray()
+                    )
+                    i = end
+                }
+                for ((_, seg) in toTrim) {
+                    val values = ContentValues().apply {
+                        put(COL_PACKAGE_NAME, seg.packageName)
+                        put(COL_APP_NAME, seg.appName)
+                        put(COL_START_AT, seg.startAt)
+                        put(COL_END_AT, seg.endAt)
+                        put(COL_DURATION_MS, seg.durationMs)
+                    }
+                    db.insertWithOnConflict(
+                        TABLE_SCREEN_SESSIONS,
+                        null,
+                        values,
+                        SQLiteDatabase.CONFLICT_REPLACE
+                    )
+                }
+            }
+
+            if (cleanPkgs.isEmpty()) {
+                val uClauses = mutableListOf<String>()
+                val uArgs = mutableListOf<String>()
+                if (rangeStart != null) {
+                    uClauses.add("$COL_UNLOCKED_AT >= ?")
+                    uArgs.add(effFrom.toString())
+                }
+                if (rangeEnd != null) {
+                    uClauses.add("$COL_UNLOCKED_AT <= ?")
+                    uArgs.add(effTo.toString())
+                }
+                val uWhere = if (uClauses.isEmpty()) null else uClauses.joinToString(" AND ")
+                modified += db.delete(
+                    TABLE_SCREEN_UNLOCKS,
+                    uWhere,
+                    if (uArgs.isEmpty()) null else uArgs.toTypedArray()
+                )
+            }
+
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+
+        NotistarPrefs.addScreenDeletedRange(appContext, cleanPkgs.ifEmpty { null }, effFrom, effTo)
+        return modified
+    }
+
     fun getStats(excludedPackages: Set<String> = emptySet()): Map<String, Any?> {
         val db = readableDatabase
         val startOfToday = Calendar.getInstance().apply {
@@ -1782,6 +2437,74 @@ class NotificationDatabaseHelper private constructor(context: Context) :
             "freedBytes" to freedBytes,
             "removedFiles" to removedFiles,
         )
+    }
+
+    fun querySavedImageNotifications(
+        packageName: String? = null,
+        limit: Int = 300,
+    ): List<Map<String, Any?>> {
+        val clauses = mutableListOf("$COL_IMAGE_PATH IS NOT NULL", "$COL_IMAGE_PATH != ''")
+        val args = mutableListOf<String>()
+        if (!packageName.isNullOrBlank()) {
+            clauses.add("$COL_PACKAGE_NAME = ?")
+            args.add(packageName.trim())
+        }
+        args.add(limit.coerceIn(1, 500).toString())
+        val sql = """
+            SELECT $COL_ID, $COL_NOTIFICATION_KEY, $COL_PACKAGE_NAME, $COL_APP_NAME,
+                   $COL_TITLE, $COL_TEXT, $COL_BIG_TEXT, $COL_SUB_TEXT, $COL_SUMMARY_TEXT,
+                   $COL_CONVERSATION_TITLE, $COL_CATEGORY, $COL_CHANNEL_ID,
+                   $COL_POSTED_AT, $COL_CAPTURED_AT, $COL_REMOVED_AT,
+                   $COL_IS_ONGOING, $COL_IS_GROUP_SUMMARY, $COL_IS_STARRED,
+                   $COL_IS_DELETED_NOTICE, $COL_DELETED_ORIGINAL_TEXT, $COL_IMAGE_PATH, $COL_ACTION_URI
+            FROM $TABLE_NOTIFICATIONS
+            WHERE ${clauses.joinToString(" AND ")}
+            ORDER BY $COL_CAPTURED_AT DESC, $COL_ID DESC
+            LIMIT ?
+        """.trimIndent()
+        val list = ArrayList<Map<String, Any?>>()
+        readableDatabase.rawQuery(sql, args.toTypedArray()).use { cursor ->
+            while (cursor.moveToNext()) {
+                list.add(cursorToMap(cursor))
+            }
+        }
+        return list
+    }
+
+    @Synchronized
+    fun deleteSavedImagesByIds(ids: List<Long>): Int {
+        val cleanIds = ids.distinct()
+        if (cleanIds.isEmpty()) return 0
+        val db = writableDatabase
+        val paths = ArrayList<String>()
+        var updated = 0
+        val batchSize = 400
+        db.beginTransaction()
+        try {
+            var i = 0
+            while (i < cleanIds.size) {
+                val end = minOf(i + batchSize, cleanIds.size)
+                val slice = cleanIds.subList(i, end)
+                val placeholders = slice.joinToString(",") { "?" }
+                val args = slice.map { it.toString() }.toTypedArray()
+                db.rawQuery(
+                    "SELECT $COL_IMAGE_PATH FROM $TABLE_NOTIFICATIONS WHERE $COL_ID IN ($placeholders) AND $COL_IMAGE_PATH IS NOT NULL",
+                    args
+                ).use { cursor ->
+                    while (cursor.moveToNext()) {
+                        cursor.getStringOrNull(0)?.takeIf { it.isNotBlank() }?.let { paths.add(it) }
+                    }
+                }
+                val values = ContentValues().apply { putNull(COL_IMAGE_PATH) }
+                updated += db.update(TABLE_NOTIFICATIONS, values, "$COL_ID IN ($placeholders)", args)
+                i = end
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        deleteUnusedImageFiles(db, paths)
+        return updated
     }
 
     private fun compactDatabase(db: SQLiteDatabase) {
@@ -2167,11 +2890,14 @@ class NotificationDatabaseHelper private constructor(context: Context) :
 
     companion object {
         private const val DATABASE_NAME = "notistar.db"
-        private const val DATABASE_VERSION = 8
+        private const val DATABASE_VERSION = 9
         private const val TABLE_NOTIFICATIONS = "notifications"
         private const val TABLE_DELETED_CALL_KEYS = "deleted_call_keys"
         private const val TABLE_SCREEN_SESSIONS = "screen_sessions"
         private const val TABLE_SCREEN_UNLOCKS = "screen_unlocks"
+        private const val TABLE_THREAD_SNAPSHOTS = "thread_snapshots"
+        private const val COL_SNAPSHOT_JSON = "snapshot_json"
+        private const val COL_UPDATED_AT = "updated_at"
         private const val COL_START_AT = "start_at"
         private const val COL_END_AT = "end_at"
         private const val COL_DURATION_MS = "duration_ms"
