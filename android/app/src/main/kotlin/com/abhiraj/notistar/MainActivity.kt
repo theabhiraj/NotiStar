@@ -407,7 +407,7 @@ class MainActivity : FlutterActivity() {
                 val fromMs = call.argument<Number>("fromMs")?.toLong()
                 val toMs = call.argument<Number>("toMs")?.toLong()
                 val sortOrder = call.argument<String>("sortOrder")
-                val excluded = NotistarPrefs.getIgnoredPackages(this)
+                val excluded = NotistarPrefs.getEffectiveIgnoredPackagesForFeed(this)
 
                 runAsync(result) {
                     NotificationDatabaseHelper.getInstance(this).queryNotifications(
@@ -437,7 +437,7 @@ class MainActivity : FlutterActivity() {
                 val includeMuted = call.argument<Boolean>("includeMuted") ?: false
                 val fromMs = call.argument<Number>("fromMs")?.toLong()
                 val toMs = call.argument<Number>("toMs")?.toLong()
-                val excluded = NotistarPrefs.getIgnoredPackages(this)
+                val excluded = NotistarPrefs.getEffectiveIgnoredPackagesForFeed(this)
 
                 runAsync(result) {
                     NotificationDatabaseHelper.getInstance(this).countNotifications(
@@ -458,7 +458,7 @@ class MainActivity : FlutterActivity() {
                 val personName = call.argument<String>("personName")
                 val phoneNumber = call.argument<String>("phoneNumber")
                 val limit = (call.argument<Number>("limit")?.toInt()) ?: 200
-                val excluded = NotistarPrefs.getIgnoredPackages(this)
+                val excluded = NotistarPrefs.getEffectiveIgnoredPackagesForFeed(this)
                 runAsync(result) {
                     NotificationDatabaseHelper.getInstance(this).queryPersonCallHistory(
                         personName = personName,
@@ -470,7 +470,11 @@ class MainActivity : FlutterActivity() {
             }
             "getAppSummaries" -> {
                 val onlyMuted = call.argument<Boolean>("onlyMuted") ?: false
-                val ignored = NotistarPrefs.getIgnoredPackages(this)
+                val ignored = if (onlyMuted) {
+                    NotistarPrefs.getIgnoredPackages(this)
+                } else {
+                    NotistarPrefs.getEffectiveIgnoredPackagesForFeed(this)
+                }
                 runAsync(result) {
                     NotificationDatabaseHelper.getInstance(this).getAppSummaries(
                         excludedPackages = if (onlyMuted) emptySet() else ignored,
@@ -479,7 +483,7 @@ class MainActivity : FlutterActivity() {
                 }
             }
             "getStats" -> {
-                val ignored = NotistarPrefs.getIgnoredPackages(this)
+                val ignored = NotistarPrefs.getEffectiveIgnoredPackagesForFeed(this)
                 runAsync(result) {
                     NotificationDatabaseHelper.getInstance(this).getStats(ignored)
                 }
@@ -678,8 +682,11 @@ class MainActivity : FlutterActivity() {
                 call.argument<Boolean>("showNoOngoingFilter")?.let {
                     NotistarPrefs.setShowNoOngoingFilter(this, it)
                 }
-                call.argument<Boolean>("showSystemUiTag")?.let {
-                    NotistarPrefs.setShowSystemUiTag(this, it)
+                call.argument<Boolean>("showTags")?.let {
+                    NotistarPrefs.setShowTags(this, it)
+                }
+                call.argument<String>("systemUiMode")?.let {
+                    NotistarPrefs.setSystemUiMode(this, it)
                 }
                 call.argument<String>("themeMode")?.let {
                     NotistarPrefs.setThemeMode(this, it)

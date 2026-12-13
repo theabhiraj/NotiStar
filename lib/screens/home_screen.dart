@@ -240,8 +240,14 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     });
   }
 
+  bool _isHiddenRecord(NotificationRecord record) {
+    if (_settings.ignoredPackages.contains(record.packageName)) return true;
+    if (record.isSystemUi && _settings.systemUiMode == 'mute') return true;
+    return false;
+  }
+
   bool _matchesCurrentFilters(NotificationRecord record) {
-    if (_settings.ignoredPackages.contains(record.packageName)) return false;
+    if (_isHiddenRecord(record)) return false;
     final matchesPackage = _filters.selectedPackages.isEmpty ||
         _filters.selectedPackages.contains(record.packageName);
     final matchesMode = switch (_filters.filterMode) {
@@ -281,7 +287,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   void _handleLiveNotificationAdded(NotificationRecord record) {
     if (!mounted) return;
-    if (_settings.ignoredPackages.contains(record.packageName)) return;
+    if (_isHiddenRecord(record)) return;
 
     final isToday = isSameCalendarDay(
       record.capturedAt,
@@ -329,7 +335,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         if (_matchingCount > 0) _matchingCount--;
       }
     });
-    if (matchesCurrentFilter != existed || !_settings.ignoredPackages.contains(record.packageName)) {
+    if (matchesCurrentFilter != existed || !_isHiddenRecord(record)) {
       _loadApps();
       _refreshStats();
     }
@@ -625,6 +631,36 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   Future<void> _refreshStats() async {
     final stats = await widget.api.getStats();
     if (mounted) setState(() => _stats = stats);
+  }
+
+  Future<void> _confirmTogglePackageIgnored(
+    String packageName,
+    String appName,
+  ) async {
+    final currentlyIgnored = _settings.ignoredPackages.contains(packageName);
+    if (!currentlyIgnored) {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text('Mute $appName?'),
+          content: Text(
+            'Notifications from $appName will be hidden from Feed and main stats. Past alerts stay accessible under Settings > Muted apps.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: const Text('Mute'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true || !mounted) return;
+    }
+    await _togglePackageIgnored(packageName, appName);
   }
 
   Future<void> _togglePackageIgnored(String packageName, String appName) async {
@@ -1708,12 +1744,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                           api: widget.api,
                           record: record,
                           highlightTerms: highlightTerms,
-                          showSystemUiTag: _settings.showSystemUiTag,
+                          showTags: _settings.showTags,
                           isAppMuted:
                               _settings.ignoredPackages.contains(record.packageName),
                           onTap: () => _openDetailSheet(record),
                           onToggleStar: () => _toggleStar(record),
-                          onMuteApp: () => _togglePackageIgnored(
+                          onMuteApp: () => _confirmTogglePackageIgnored(
                             record.packageName,
                             record.appName,
                           ),

@@ -105,7 +105,8 @@ abstract class NotistarApi {
     bool? toggleBlockedCapture,
     String? defaultFeedFilter,
     bool? showNoOngoingFilter,
-    bool? showSystemUiTag,
+    bool? showTags,
+    String? systemUiMode,
     String? themeMode,
   });
   Future<Uint8List?> getAppIcon(String packageName);
@@ -395,7 +396,8 @@ class MethodChannelNotistarApi implements NotistarApi {
     bool? toggleBlockedCapture,
     String? defaultFeedFilter,
     bool? showNoOngoingFilter,
-    bool? showSystemUiTag,
+    bool? showTags,
+    String? systemUiMode,
     String? themeMode,
   }) async {
     final args = <String, dynamic>{};
@@ -416,8 +418,11 @@ class MethodChannelNotistarApi implements NotistarApi {
     if (showNoOngoingFilter != null) {
       args['showNoOngoingFilter'] = showNoOngoingFilter;
     }
-    if (showSystemUiTag != null) {
-      args['showSystemUiTag'] = showSystemUiTag;
+    if (showTags != null) {
+      args['showTags'] = showTags;
+    }
+    if (systemUiMode != null) {
+      args['systemUiMode'] = systemUiMode;
     }
     if (themeMode != null) {
       args['themeMode'] = themeMode;

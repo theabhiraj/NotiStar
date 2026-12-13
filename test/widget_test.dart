@@ -619,18 +619,44 @@ class FakeNotistarApi implements NotistarApi {
     bool? toggleBlockedCapture,
     String? defaultFeedFilter,
     bool? showNoOngoingFilter,
-    bool? showSystemUiTag,
+    bool? showTags,
+    String? systemUiMode,
     String? themeMode,
   }) async {
     final next = Set<String>.from(settings.ignoredPackages);
+    final nextBlocked = Set<String>.from(settings.blockedCapturePackages);
+    var nextSystemUiMode = systemUiMode != null
+        ? CaptureSettings.normalizeSystemUiMode(systemUiMode)
+        : settings.systemUiMode;
+    if (systemUiMode != null) {
+      if (nextSystemUiMode == 'off') {
+        next.removeAll(['com.android.systemui', 'android']);
+      } else if (nextSystemUiMode == 'mute') {
+        nextBlocked.removeAll(['com.android.systemui', 'android']);
+        next.remove('android');
+        next.add('com.android.systemui');
+      } else {
+        nextBlocked.removeAll(['com.android.systemui', 'android']);
+        next.removeAll(['com.android.systemui', 'android']);
+      }
+    }
     if (togglePackageName != null && toggleIgnored != null) {
       if (toggleIgnored) {
         next.add(togglePackageName);
+        if (togglePackageName == 'com.android.systemui' ||
+            togglePackageName == 'android') {
+          nextSystemUiMode = 'mute';
+        }
       } else {
-        next.remove(togglePackageName);
+        if (togglePackageName == 'com.android.systemui' ||
+            togglePackageName == 'android') {
+          next.removeAll(['com.android.systemui', 'android']);
+          if (nextSystemUiMode == 'mute') nextSystemUiMode = 'on';
+        } else {
+          next.remove(togglePackageName);
+        }
       }
     }
-    final nextBlocked = Set<String>.from(settings.blockedCapturePackages);
     if (toggleBlockedPackageName != null && toggleBlockedCapture != null) {
       if (toggleBlockedCapture) {
         nextBlocked.add(toggleBlockedPackageName);
@@ -653,7 +679,8 @@ class FakeNotistarApi implements NotistarApi {
       blockedCapturePackages: nextBlocked,
       defaultFeedFilter: nextDefault,
       showNoOngoingFilter: nextShowNoOngoing,
-      showSystemUiTag: showSystemUiTag ?? settings.showSystemUiTag,
+      showTags: showTags ?? settings.showTags,
+      systemUiMode: nextSystemUiMode,
       themeMode: themeMode != null
           ? CaptureSettings.normalizeThemeMode(themeMode)
           : settings.themeMode,
@@ -3823,8 +3850,8 @@ void main() {
     await tester.pumpWidget(NotistarApp(api: api));
     await tester.pumpAndSettle();
 
-    // System UI badge hidden on Feed by default
-    expect(find.text('System UI'), findsNothing);
+    // All tags (including System UI) are visible on Feed by default
+    expect(find.text('System UI'), findsOneWidget);
     // Tap Phone System active card -> shows Dismissed: Active in shade
     await tester.tap(find.text('Tap to turn off USB debugging'));
     await tester.pumpAndSettle();
@@ -3848,26 +3875,39 @@ void main() {
     await tester.tapAt(const Offset(20, 20));
     await tester.pumpAndSettle();
 
-    // Mute WhatsApp directly from the Feed card mute button next to Star
+    // Verify Star and Mute buttons sit compactly together on the same card and Feed Mute asks for confirmation
+    final waStarRect = tester.getRect(find.byTooltip('Star').first);
+    final waMuteRect = tester.getRect(find.byTooltip('Mute WhatsApp'));
+    expect(waMuteRect.left - waStarRect.right, lessThanOrEqualTo(6));
+
     await tester.tap(find.byTooltip('Mute WhatsApp'));
+    await tester.pumpAndSettle();
+    expect(find.text('Mute WhatsApp?'), findsOneWidget);
+    await tester.tap(find.widgetWithText(TextButton, 'Cancel'));
+    await tester.pumpAndSettle();
+    expect(api.settings.ignoredPackages.contains('com.whatsapp'), isFalse);
+
+    await tester.tap(find.byTooltip('Mute WhatsApp'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, 'Mute'));
     await tester.pumpAndSettle();
     expect(api.settings.ignoredPackages.contains('com.whatsapp'), isTrue);
     expect(find.text('Catch up at 7?'), findsNothing);
 
-    // Enable System UI tag + block capture via Muted apps & Settings -> Stop capturing apps
+    // Toggle Show tags OFF in Settings + block capture via Muted apps & Settings -> Stop capturing apps
     await tester.tap(find.byTooltip('Settings'));
     await tester.pumpAndSettle();
 
     await tester.scrollUntilVisible(
-      find.text("Show 'System UI' tag"),
+      find.text('Show tags'),
       200,
       scrollable: find.byType(Scrollable).first,
     );
-    await tester.ensureVisible(find.text("Show 'System UI' tag"));
+    await tester.ensureVisible(find.text('Show tags'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text("Show 'System UI' tag"));
+    await tester.tap(find.text('Show tags'));
     await tester.pumpAndSettle();
-    expect(api.settings.showSystemUiTag, isTrue);
+    expect(api.settings.showTags, isFalse);
 
     await tester.scrollUntilVisible(
       find.text('Muted apps (1)'),
@@ -3904,10 +3944,10 @@ void main() {
     await tester.tapAt(const Offset(20, 20));
     await tester.pumpAndSettle();
 
-    // Return to Feed and confirm System UI tag is now visible
+    // Return to Feed and confirm tags are now hidden
     await tester.pageBack();
     await tester.pumpAndSettle();
-    expect(find.text('System UI'), findsOneWidget);
+    expect(find.text('System UI'), findsNothing);
   });
 
   testWidgets(
@@ -4012,5 +4052,268 @@ void main() {
       find.text('Missed call earlier? Our video call ended too soon'),
       findsNothing,
     );
+  });
+
+  testWidgets(
+      'Screen Time Sun-Sat weekly bars leave future days blank and browse previous weeks interactively',
+      (WidgetTester tester) async {
+    const labels = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+    final sunToday = DateTime(2026, 12, 13).millisecondsSinceEpoch;
+    final queriedOffsets = <int>[];
+
+    final api = FakeNotistarApi(
+      status: const ServiceStatus(
+        notificationAccessGranted: true,
+        listenerConnected: true,
+        batteryOptimizationIgnored: true,
+        keepAliveRunning: true,
+        postNotificationsGranted: true,
+        callLogGranted: true,
+        androidSdkInt: 36,
+        manufacturer: 'Google',
+        model: 'Pixel',
+      ),
+      screenTimeReportBuilder: (dayOffset) {
+        queriedOffsets.add(dayOffset);
+        final isPrevWeek = dayOffset >= 1;
+        final weekOffsetStart = isPrevWeek ? 7 : 0;
+        final weekSunMs = sunToday - (weekOffsetStart * 86400000);
+        final dailyTotals = List<ScreenTimeDailyTotal>.generate(7, (idx) {
+          final offset = weekOffsetStart - idx;
+          final dayMs = weekSunMs + (idx * 86400000);
+          return ScreenTimeDailyTotal(
+            dayOffset: offset,
+            dayStartMs: dayMs,
+            label: labels[idx],
+            totalMs: offset < 0 ? 0 : (isPrevWeek ? (45 + idx * 10) * 60000 : 120 * 60000),
+            unlockCount: offset < 0 ? 0 : 12,
+          );
+        });
+        return ScreenTimeReport(
+          usageAccessGranted: true,
+          appBlockerEnabled: true,
+          dayOffset: dayOffset,
+          dayStartMs: sunToday - (dayOffset * 86400000),
+          dayEndMs: sunToday - (dayOffset * 86400000) + 3600000,
+          totalScreenTimeMs: isPrevWeek
+              ? ((45 + (7 - dayOffset) * 10) * 60000)
+              : 120 * 60000,
+          unlockCount: 12,
+          launchCount: 6,
+          notificationCount: 4,
+          dailyTotals: dailyTotals,
+          hourlyMs: List<int>.filled(24, 0),
+          apps: const [],
+        );
+      },
+    );
+    addTearDown(api.dispose);
+
+    await tester.pumpWidget(NotistarApp(api: api));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Screen Time'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Dec 13–19'), findsOneWidget);
+    expect(find.text('2h'), findsOneWidget);
+
+    // Tapping a future blank day (Mon) on current Sunday week does nothing
+    final callsBeforeFutureTap = queriedOffsets.length;
+    await tester.tap(find.text('Mon'));
+    await tester.pumpAndSettle();
+    expect(queriedOffsets.length, callsBeforeFutureTap);
+
+    // Jump to previous week (Dec 6–12) via interactive week bar arrow
+    await tester.tap(find.byTooltip('Previous week'));
+    await tester.pumpAndSettle();
+    expect(queriedOffsets.last, 7);
+    expect(find.text('Dec 6–12'), findsOneWidget);
+
+    // Tapping Tuesday in previous week selects that day (dayOffset = 5 -> 45 + 20 = 65m -> 1h 5m)
+    await tester.tap(find.text('Tue'));
+    await tester.pumpAndSettle();
+    expect(queriedOffsets.last, 5);
+    expect(find.text('1h 5m'), findsOneWidget);
+
+    // Return to current week via Next week button
+    await tester.tap(find.byTooltip('Next week'));
+    await tester.pumpAndSettle();
+    expect(find.text('Dec 13–19'), findsOneWidget);
+  });
+
+  testWidgets(
+      'System UI notifications default to Off and toggle between Off, On, and Mute cleanly',
+      (WidgetTester tester) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final api = FakeNotistarApi(
+      status: const ServiceStatus(
+        notificationAccessGranted: true,
+        listenerConnected: true,
+        batteryOptimizationIgnored: true,
+        keepAliveRunning: true,
+        postNotificationsGranted: true,
+        callLogGranted: true,
+        androidSdkInt: 36,
+        manufacturer: 'Google',
+        model: 'Pixel',
+      ),
+      initialRecords: [
+        NotificationRecord(
+          id: 401,
+          notificationKey: '0|com.android.systemui|1|null|0',
+          packageName: 'com.android.systemui',
+          appName: 'System UI',
+          title: 'Charging slowly',
+          text: 'Check cable',
+          postedAt: now - 1000,
+          capturedAt: now - 1000,
+          isOngoing: true,
+          isGroupSummary: false,
+          isStarred: false,
+        ),
+      ],
+    );
+    addTearDown(api.dispose);
+
+    expect(api.settings.systemUiMode, 'off');
+
+    await tester.pumpWidget(NotistarApp(api: api));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byTooltip('Settings'));
+    await tester.pumpAndSettle();
+
+    await tester.scrollUntilVisible(
+      find.text('System UI notifications'),
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.ensureVisible(find.text('Mute'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Not captured or saved'), findsOneWidget);
+
+    // Choose On (Show in Feed)
+    await tester.tap(find.text('On'));
+    await tester.pumpAndSettle();
+    expect(api.settings.systemUiMode, 'on');
+    expect(find.text('Captured and shown in Feed'), findsOneWidget);
+
+    // Choose Mute (Not in Feed, shown in Muted apps)
+    await tester.tap(find.text('Mute'));
+    await tester.pumpAndSettle();
+    expect(api.settings.systemUiMode, 'mute');
+    expect(api.settings.ignoredPackages.contains('com.android.systemui'), isTrue);
+    expect(
+      find.text('Hidden from Feed, viewable in Muted apps'),
+      findsOneWidget,
+    );
+
+    await tester.scrollUntilVisible(
+      find.text('Muted apps (1)'),
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.ensureVisible(find.text('Muted apps (1)'));
+    await tester.pumpAndSettle();
+    expect(find.text('Muted apps (1)'), findsOneWidget);
+
+    // Verify back on Feed hides the System UI card when muted
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    expect(find.text('Charging slowly'), findsNothing);
+  });
+
+  testWidgets(
+      'NotificationTile deduplicates redundant conversationTitle prefix and promotes placeholder media card cleanly',
+      (WidgetTester tester) async {
+    final tmpDir = Directory.systemTemp.createTempSync('notistar_ig_reel_');
+    addTearDown(() {
+      if (tmpDir.existsSync()) tmpDir.deleteSync(recursive: true);
+    });
+    final pngBytes = Uint8List.fromList([
+      0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+      0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+      0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00,
+      0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+      0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+      0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ]);
+    final reelThumb = File('${tmpDir.path}/ig_reel.png')
+      ..writeAsBytesSync(pngBytes);
+
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final api = FakeNotistarApi(
+      status: const ServiceStatus(
+        notificationAccessGranted: true,
+        listenerConnected: true,
+        batteryOptimizationIgnored: true,
+        keepAliveRunning: true,
+        postNotificationsGranted: true,
+        callLogGranted: true,
+        androidSdkInt: 36,
+        manufacturer: 'Google',
+        model: 'Pixel',
+      ),
+      initialRecords: [
+        NotificationRecord(
+          id: 501,
+          notificationKey: '0|com.instagram.android|ig1|direct|0',
+          packageName: 'com.instagram.android',
+          appName: 'Instagram',
+          title: 'theabhirajrathod: rushikesh pardeshi',
+          conversationTitle: 'theabhirajrathod',
+          text: 'rushikesh pardeshi: 📷 Photo',
+          postedAt: now - 1000,
+          capturedAt: now - 1000,
+          isOngoing: false,
+          isGroupSummary: false,
+          isStarred: false,
+          channelId: 'ig_direct',
+          imagePath: reelThumb.path,
+        ),
+      ],
+    );
+    addTearDown(api.dispose);
+
+    await tester.pumpWidget(NotistarApp(api: api));
+    await tester.pumpAndSettle();
+
+    // Redundant "theabhirajrathod • theabhirajrathod: ..." prefix is deduplicated cleanly
+    expect(find.text('theabhirajrathod: rushikesh pardeshi'), findsOneWidget);
+    expect(
+      find.text('theabhirajrathod • theabhirajrathod: rushikesh pardeshi'),
+      findsNothing,
+    );
+
+    // Live update promoting placeholder to actual reel label keeps 1 card & preserves image
+    api.emitEvent({
+      'type': 'notification_updated',
+      'data': {
+        'id': 501,
+        'notificationKey': '0|com.instagram.android|ig1|direct|0',
+        'packageName': 'com.instagram.android',
+        'appName': 'Instagram',
+        'title': 'theabhirajrathod: rushikesh pardeshi',
+        'conversationTitle': 'theabhirajrathod',
+        'text': 'rushikesh pardeshi: Sent a reel by sufiyan_s07_',
+        'postedAt': now - 1000,
+        'capturedAt': now - 1000,
+        'isOngoing': false,
+        'isGroupSummary': false,
+        'isStarred': false,
+        'channelId': 'ig_direct',
+        'imagePath': reelThumb.path,
+      },
+    });
+    await tester.pumpAndSettle();
+
+    expect(
+      find.text('rushikesh pardeshi: Sent a reel by sufiyan_s07_'),
+      findsOneWidget,
+    );
+    expect(find.text('rushikesh pardeshi: 📷 Photo'), findsNothing);
+    expect(find.byType(Image), findsOneWidget);
   });
 }

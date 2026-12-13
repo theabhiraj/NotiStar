@@ -18,7 +18,7 @@ class NotificationTile extends StatelessWidget {
     required this.onToggleStar,
     this.onMuteApp,
     this.isAppMuted = false,
-    this.showSystemUiTag = false,
+    this.showTags = true,
     this.onLongPress,
     this.highlightTerms = const [],
     this.margin,
@@ -30,7 +30,7 @@ class NotificationTile extends StatelessWidget {
   final VoidCallback onToggleStar;
   final VoidCallback? onMuteApp;
   final bool isAppMuted;
-  final bool showSystemUiTag;
+  final bool showTags;
   final VoidCallback? onLongPress;
   final List<String> highlightTerms;
   final EdgeInsetsGeometry? margin;
@@ -44,6 +44,20 @@ class NotificationTile extends StatelessWidget {
         lower == 'this message has been deleted' ||
         lower == 'message was deleted' ||
         lower == 'message has been deleted';
+  }
+
+  String _formatCardHeaderTitle(NotificationRecord record) {
+    final conv = record.conversationTitle?.trim();
+    final main = record.displayTitle;
+    if (conv == null || conv.isEmpty || conv == main) return main;
+    final lowerMain = main.toLowerCase();
+    final lowerConv = conv.toLowerCase();
+    if (lowerMain.startsWith('$lowerConv:') ||
+        lowerMain.startsWith('$lowerConv ') ||
+        lowerMain.startsWith('$lowerConv•')) {
+      return main;
+    }
+    return '$conv • $main';
   }
 
   String? _cleanChannelPill() {
@@ -76,8 +90,8 @@ class NotificationTile extends StatelessWidget {
               ))
         : ns.surfaceCard;
 
-    final statusBadge = _resolveStatusBadge(ns);
-    final channelPill = _cleanChannelPill();
+    final statusBadge = showTags ? _resolveStatusBadge(ns) : null;
+    final channelPill = showTags ? _cleanChannelPill() : null;
 
     return Container(
       margin: margin ?? const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
@@ -175,16 +189,16 @@ class NotificationTile extends StatelessWidget {
                               ],
                             ),
                           ),
-                          const SizedBox(width: 6),
+                          const SizedBox(width: 4),
                           IconButton(
                             onPressed: onToggleStar,
                             tooltip: record.isStarred ? 'Unstar' : 'Star',
-                            padding: EdgeInsets.zero,
-                            constraints: const BoxConstraints(
-                              minWidth: 28,
-                              minHeight: 28,
+                            style: IconButton.styleFrom(
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              padding: EdgeInsets.zero,
+                              minimumSize: const Size(24, 24),
+                              fixedSize: const Size(26, 26),
                             ),
-                            visualDensity: VisualDensity.compact,
                             icon: Icon(
                               record.isStarred
                                   ? Icons.star_rounded
@@ -202,12 +216,12 @@ class NotificationTile extends StatelessWidget {
                               tooltip: isAppMuted
                                   ? 'Unmute ${record.appName}'
                                   : 'Mute ${record.appName}',
-                              padding: EdgeInsets.zero,
-                              constraints: const BoxConstraints(
-                                minWidth: 28,
-                                minHeight: 28,
+                              style: IconButton.styleFrom(
+                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                padding: EdgeInsets.zero,
+                                minimumSize: const Size(24, 24),
+                                fixedSize: const Size(26, 26),
                               ),
-                              visualDensity: VisualDensity.compact,
                               icon: Icon(
                                 isAppMuted
                                     ? Icons.notifications_active_outlined
@@ -232,12 +246,7 @@ class NotificationTile extends StatelessWidget {
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
                                 buildHighlightedText(
-                                  record.conversationTitle != null &&
-                                          record.conversationTitle!.isNotEmpty &&
-                                          record.conversationTitle !=
-                                              record.displayTitle
-                                      ? '${record.conversationTitle} • ${record.displayTitle}'
-                                      : record.displayTitle,
+                                  _formatCardHeaderTitle(record),
                                   highlightTerms,
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
@@ -473,7 +482,6 @@ class NotificationTile extends StatelessWidget {
       );
     }
     if (record.isSystemUi) {
-      if (!showSystemUiTag) return null;
       return _SmallTag(
         label: 'System UI',
         fg: ns.inkSecondary,

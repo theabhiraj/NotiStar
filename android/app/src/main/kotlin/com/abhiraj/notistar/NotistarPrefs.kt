@@ -25,10 +25,13 @@ object NotistarPrefs {
     private const val KEY_SCREEN_DELETED_PKG_RANGES = "screen_deleted_pkg_ranges"
     private const val KEY_SHOW_NO_ONGOING_FILTER = "show_no_ongoing_filter"
     private const val KEY_BLOCKED_CAPTURE_PACKAGES = "blocked_capture_packages"
-    private const val KEY_SHOW_SYSTEM_UI_TAG = "show_system_ui_tag"
+    private const val KEY_SHOW_TAGS = "show_tags"
+    private const val KEY_SYSTEM_UI_MODE = "system_ui_mode"
 
     private val VALID_DEFAULT_FILTERS = setOf("all", "no_ongoing", "apps", "calls", "today")
     private val VALID_THEME_MODES = setOf("system", "light", "dark")
+    private val VALID_SYSTEM_UI_MODES = setOf("off", "on", "mute")
+    val SYSTEM_UI_PACKAGES = setOf("com.android.systemui", "android")
 
     private fun prefs(context: Context): SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -64,9 +67,21 @@ object NotistarPrefs {
         if (ignored) {
             current.add(packageName)
         } else {
-            current.remove(packageName)
+            if (isSystemUiPackage(packageName)) {
+                current.removeAll(SYSTEM_UI_PACKAGES)
+            } else {
+                current.remove(packageName)
+            }
         }
-        prefs(context).edit().putStringSet(KEY_IGNORED_PACKAGES, current).apply()
+        val editor = prefs(context).edit().putStringSet(KEY_IGNORED_PACKAGES, current)
+        if (isSystemUiPackage(packageName)) {
+            if (ignored) {
+                editor.putString(KEY_SYSTEM_UI_MODE, "mute")
+            } else if (getSystemUiMode(context) == "mute") {
+                editor.putString(KEY_SYSTEM_UI_MODE, "on")
+            }
+        }
+        editor.apply()
     }
 
     fun getDailyScreenGoalMinutes(context: Context): Int =
@@ -340,14 +355,64 @@ object NotistarPrefs {
         } else {
             current.remove(packageName)
         }
-        prefs(context).edit().putStringSet(KEY_BLOCKED_CAPTURE_PACKAGES, current).apply()
+        val editor = prefs(context).edit().putStringSet(KEY_BLOCKED_CAPTURE_PACKAGES, current)
+        if (isSystemUiPackage(packageName)) {
+            if (blocked) {
+                editor.putString(KEY_SYSTEM_UI_MODE, "off")
+            } else if (getSystemUiMode(context) == "off") {
+                editor.putString(
+                    KEY_SYSTEM_UI_MODE,
+                    if (getIgnoredPackages(context).contains("com.android.systemui")) "mute" else "on"
+                )
+            }
+        }
+        editor.apply()
     }
 
-    fun isShowSystemUiTag(context: Context): Boolean =
-        prefs(context).getBoolean(KEY_SHOW_SYSTEM_UI_TAG, false)
+    fun isSystemUiPackage(packageName: String): Boolean =
+        SYSTEM_UI_PACKAGES.contains(packageName)
 
-    fun setShowSystemUiTag(context: Context, show: Boolean) {
-        prefs(context).edit().putBoolean(KEY_SHOW_SYSTEM_UI_TAG, show).apply()
+    fun getSystemUiMode(context: Context): String {
+        val raw = prefs(context).getString(KEY_SYSTEM_UI_MODE, "off")
+        return if (raw != null && VALID_SYSTEM_UI_MODES.contains(raw)) raw else "off"
+    }
+
+    fun setSystemUiMode(context: Context, mode: String) {
+        val normalized = if (VALID_SYSTEM_UI_MODES.contains(mode)) mode else "off"
+        val ignored = getIgnoredPackages(context).toMutableSet()
+        val blocked = getBlockedCapturePackages(context).toMutableSet()
+        when (normalized) {
+            "off" -> {
+                ignored.removeAll(SYSTEM_UI_PACKAGES)
+            }
+            "mute" -> {
+                blocked.removeAll(SYSTEM_UI_PACKAGES)
+                ignored.remove("android")
+                ignored.add("com.android.systemui")
+            }
+            "on" -> {
+                blocked.removeAll(SYSTEM_UI_PACKAGES)
+                ignored.removeAll(SYSTEM_UI_PACKAGES)
+            }
+        }
+        prefs(context).edit()
+            .putString(KEY_SYSTEM_UI_MODE, normalized)
+            .putStringSet(KEY_IGNORED_PACKAGES, ignored)
+            .putStringSet(KEY_BLOCKED_CAPTURE_PACKAGES, blocked)
+            .apply()
+    }
+
+    fun getEffectiveIgnoredPackagesForFeed(context: Context): Set<String> {
+        val ignored = getIgnoredPackages(context)
+        if (getSystemUiMode(context) != "mute") return ignored
+        return ignored + SYSTEM_UI_PACKAGES
+    }
+
+    fun isShowTags(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_SHOW_TAGS, true)
+
+    fun setShowTags(context: Context, show: Boolean) {
+        prefs(context).edit().putBoolean(KEY_SHOW_TAGS, show).apply()
     }
 
     fun getThemeMode(context: Context): String {
@@ -368,7 +433,8 @@ object NotistarPrefs {
         "blockedCapturePackages" to getBlockedCapturePackages(context).sorted(),
         "defaultFeedFilter" to getDefaultFeedFilter(context),
         "showNoOngoingFilter" to isShowNoOngoingFilter(context),
-        "showSystemUiTag" to isShowSystemUiTag(context),
+        "showTags" to isShowTags(context),
+        "systemUiMode" to getSystemUiMode(context),
         "themeMode" to getThemeMode(context),
     )
 }

@@ -164,6 +164,7 @@ class NotificationDatabaseHelper private constructor(context: Context) :
         val isSelf: Boolean,
         val hasMediaHint: Boolean,
         val localIndex: Int,
+        val isMediaPlaceholder: Boolean = false,
     )
 
     data class StoredSnapshotEntry(
@@ -173,11 +174,13 @@ class NotificationDatabaseHelper private constructor(context: Context) :
         val ts: Long,
         val rowId: Long,
         val hasImg: Boolean,
+        val placeholder: Boolean = false,
     )
 
     data class ThreadDeltaPlan(
         val newEntries: List<ThreadNewEntry>,
         val mediaPatchCandidates: List<ThreadMediaPatchCandidate>,
+        val textPatchCandidates: List<ThreadTextPatchCandidate> = emptyList(),
     )
 
     data class ThreadNewEntry(
@@ -187,6 +190,11 @@ class NotificationDatabaseHelper private constructor(context: Context) :
     )
 
     data class ThreadMediaPatchCandidate(
+        val input: ThreadMessageInput,
+        val targetRowId: Long,
+    )
+
+    data class ThreadTextPatchCandidate(
         val input: ThreadMessageInput,
         val targetRowId: Long,
     )
@@ -254,6 +262,7 @@ class NotificationDatabaseHelper private constructor(context: Context) :
         // as new notifications, so rolling head trims/duplicates never re-trigger old cards.
         val lastMatchedCurrIdx = matchedPrevIdx.indexOfLast { it >= 0 }
         val newEntries = mutableListOf<ThreadNewEntry>()
+        val textPatches = mutableListOf<ThreadTextPatchCandidate>()
 
         for (cIdx in currInputs.indices) {
             if (matchedPrevIdx[cIdx] >= 0) continue
@@ -262,6 +271,21 @@ class NotificationDatabaseHelper private constructor(context: Context) :
             if (cIdx <= lastMatchedCurrIdx && !explicitDelete) {
                 // Head item shifted/edited without being a new tail message or explicit delete
                 continue
+            }
+
+            if (!curr.isSelf && !curr.isMediaPlaceholder && !explicitDelete) {
+                val promoPrevIdx = prevEntries.indices.firstOrNull { pIdx ->
+                    if (prevUsed[pIdx]) return@firstOrNull false
+                    val p = prevEntries[pIdx]
+                    p.placeholder &&
+                        p.rowId > 0L &&
+                        (curr.timeMs == 0L || p.ts == 0L || kotlin.math.abs(curr.timeMs - p.ts) <= 10_000L)
+                }
+                if (promoPrevIdx != null) {
+                    prevUsed[promoPrevIdx] = true
+                    textPatches.add(ThreadTextPatchCandidate(curr, prevEntries[promoPrevIdx].rowId))
+                    continue
+                }
             }
 
             var replacedText: String? = null
@@ -295,7 +319,7 @@ class NotificationDatabaseHelper private constructor(context: Context) :
             )
         }
 
-        return ThreadDeltaPlan(newEntries, mediaPatches)
+        return ThreadDeltaPlan(newEntries, mediaPatches, textPatches)
     }
 
     @Synchronized
@@ -304,6 +328,7 @@ class NotificationDatabaseHelper private constructor(context: Context) :
         currInputs: List<ThreadMessageInput>,
         insertedRowInfo: Map<Int, Pair<Long, Boolean>>,
         patchedRowIds: Set<Long>,
+        textPatchedRowInfo: Map<Int, Pair<Long, Boolean>>,
         nowMs: Long,
     ) {
         val db = writableDatabase
@@ -316,10 +341,13 @@ class NotificationDatabaseHelper private constructor(context: Context) :
         val arr = JSONArray()
         for (curr in currInputs) {
             val inserted = insertedRowInfo[curr.localIndex]
+            val textPatched = textPatchedRowInfo[curr.localIndex]
             val existingQueue = prevBySig[curr.signature]
             val prevMatch = if (!existingQueue.isNullOrEmpty()) existingQueue.removeAt(0) else null
-            val rowId = inserted?.first ?: prevMatch?.rowId ?: 0L
-            val hasImg = inserted?.second ?: ((prevMatch?.hasImg == true) || (rowId > 0L && patchedRowIds.contains(rowId)))
+            val rowId = inserted?.first ?: textPatched?.first ?: prevMatch?.rowId ?: 0L
+            val hasImg = inserted?.second
+                ?: textPatched?.second
+                ?: ((prevMatch?.hasImg == true) || (rowId > 0L && patchedRowIds.contains(rowId)))
 
             val obj = JSONObject().apply {
                 put("sig", curr.signature)
@@ -328,6 +356,7 @@ class NotificationDatabaseHelper private constructor(context: Context) :
                 put("ts", curr.timeMs)
                 put("rowId", rowId)
                 put("hasImg", hasImg)
+                put("placeholder", curr.isMediaPlaceholder)
             }
             arr.put(obj)
         }
@@ -338,6 +367,32 @@ class NotificationDatabaseHelper private constructor(context: Context) :
             put(COL_UPDATED_AT, nowMs)
         }
         db.insertWithOnConflict(TABLE_THREAD_SNAPSHOTS, null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    @Synchronized
+    fun patchNotificationTextAndMedia(
+        rowId: Long,
+        title: String?,
+        formattedBody: String,
+        imagePath: String?,
+        contentHash: String,
+    ): Map<String, Any?>? {
+        if (rowId <= 0L) return null
+        val db = writableDatabase
+        val patch = ContentValues().apply {
+            if (!title.isNullOrBlank()) {
+                put(COL_TITLE, title)
+            }
+            put(COL_TEXT, formattedBody)
+            put(COL_BIG_TEXT, formattedBody)
+            put(COL_CONTENT_HASH, contentHash)
+            if (!imagePath.isNullOrBlank()) {
+                put(COL_IMAGE_PATH, imagePath)
+            }
+        }
+        val updated = db.update(TABLE_NOTIFICATIONS, patch, "$COL_ID = ?", arrayOf(rowId.toString()))
+        if (updated <= 0) return null
+        return queryNotificationById(db, rowId)
     }
 
     @Synchronized
@@ -412,6 +467,7 @@ class NotificationDatabaseHelper private constructor(context: Context) :
                         ts = obj.optLong("ts", 0L),
                         rowId = obj.optLong("rowId", 0L),
                         hasImg = obj.optBoolean("hasImg", false),
+                        placeholder = obj.optBoolean("placeholder", false),
                     )
                 )
             }

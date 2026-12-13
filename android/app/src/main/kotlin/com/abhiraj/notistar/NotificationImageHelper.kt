@@ -131,13 +131,20 @@ object NotificationImageHelper {
         // 5. Fallback to notification largeIcon:
         //    - Google Photos always uses rich thumbnail in largeIcon.
         //    - Non-MessagingStyle notifications can use largeIcon for media hints.
-        //    - In MessagingStyle chat apps (e.g. WhatsApp), ONLY use largeIcon for explicit stickers
-        //      when the icon isn't the sender's contact profile avatar (never for "📷 Photo" when auto-download is off).
+        //    - In MessagingStyle chat apps (e.g. WhatsApp/Instagram), use largeIcon when it's not
+        //      the sender's contact avatar for stickers, reels/videos/posts/stories, or whenever an
+        //      explicit messageUri was attached on the notification (e.g. Instagram URI fallback).
         val pkg = sbn.packageName?.lowercase().orEmpty()
         val combined = "${title.orEmpty()} ${text.orEmpty()}".lowercase()
         val isStickerText = combined.contains("sticker")
+        val isRichSocialMediaText = isStickerText ||
+            combined.contains("reel") ||
+            combined.contains("video") ||
+            combined.contains("post") ||
+            combined.contains("story") ||
+            combined.contains("clip")
         val isGeneralMediaHint = pkg == "com.google.android.apps.photos" ||
-            isStickerText ||
+            isRichSocialMediaText ||
             combined.contains("gif") ||
             combined.contains("📷") ||
             combined.contains("🖼") ||
@@ -147,7 +154,7 @@ object NotificationImageHelper {
 
         val allowLargeIcon = pkg == "com.google.android.apps.photos" ||
             (!hasMessagingStyle && isGeneralMediaHint) ||
-            (hasMessagingStyle && isStickerText)
+            (hasMessagingStyle && (isRichSocialMediaText || messageUri != null))
 
         if (allowLargeIcon && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             val largeIcon = notification.getLargeIcon()
@@ -208,7 +215,12 @@ object NotificationImageHelper {
             lower.contains("📷") ||
             lower.contains("🖼") ||
             lower.contains("photo") ||
-            lower.contains("image")
+            lower.contains("image") ||
+            lower.contains("reel") ||
+            lower.contains("video") ||
+            lower.contains("post") ||
+            lower.contains("story") ||
+            lower.contains("clip")
     }
 
     fun persistImageBytes(context: Context, media: ExtractedMedia): String? {

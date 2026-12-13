@@ -153,6 +153,11 @@ class NotistarListenerService : NotificationListenerService() {
         ) {
             return
         }
+        if ((NotistarPrefs.isSystemUiPackage(pkg) || NotistarPrefs.isSystemUiPackage(rawPkg)) &&
+            NotistarPrefs.getSystemUiMode(ctx) == "off"
+        ) {
+            return
+        }
 
         val notification = sbn.notification ?: return
         val contentIntent = notification.contentIntent
@@ -236,7 +241,7 @@ class NotistarListenerService : NotificationListenerService() {
                 val entry = messagingEntries[idx]
                 if (entry.isSelf) continue
                 val allowFallback = (idx == messagingEntries.lastIndex) &&
-                    (isMediaOrStickerPhrase(entry.text) || messagingEntries.size == 1)
+                    (isMediaOrStickerPhrase(entry.text) || entry.uri != null || messagingEntries.size == 1)
                 val uriKey = entry.uri?.toString().orEmpty()
                 val cacheKey = "$notificationKey|${entry.signature}|$uriKey"
                 if (entry.uri != null && !uriKey.isEmpty() && processedMediaKeys.contains(cacheKey)) {
@@ -277,6 +282,7 @@ class NotistarListenerService : NotificationListenerService() {
                             isSelf = entry.isSelf,
                             hasMediaHint = mediaByLocalIndex.containsKey(entry.localIndex),
                             localIndex = entry.localIndex,
+                            isMediaPlaceholder = entry.isMediaPlaceholder,
                         )
                     }
                     val plan = dbHelper.planMessagingThreadDelta(
@@ -295,6 +301,29 @@ class NotistarListenerService : NotificationListenerService() {
                         )
                         if (updatedRow != null) {
                             patchedRowIds.add(patchCandidate.targetRowId)
+                            NotistarEventBus.emitNotificationUpdated(updatedRow)
+                        }
+                    }
+
+                    val textPatchedRowInfo = HashMap<Int, Pair<Long, Boolean>>()
+                    for (textPatch in plan.textPatchCandidates) {
+                        val input = textPatch.input
+                        val media = mediaByLocalIndex[input.localIndex]
+                        val savedPath = if (media != null) {
+                            NotificationImageHelper.persistImageBytes(ctx, media)
+                        } else {
+                            null
+                        }
+                        val updatedRow = dbHelper.patchNotificationTextAndMedia(
+                            rowId = textPatch.targetRowId,
+                            title = title,
+                            formattedBody = input.formattedBody,
+                            imagePath = savedPath,
+                            contentHash = sha256("$pkg|${title.orEmpty()}|${input.formattedBody}|${input.timeMs}|${media?.sha256.orEmpty()}"),
+                        )
+                        if (updatedRow != null) {
+                            val hasImg = (updatedRow["imagePath"] as? String)?.isNotBlank() == true
+                            textPatchedRowInfo[input.localIndex] = textPatch.targetRowId to hasImg
                             NotistarEventBus.emitNotificationUpdated(updatedRow)
                         }
                     }
@@ -361,6 +390,7 @@ class NotistarListenerService : NotificationListenerService() {
                         currInputs = inputs,
                         insertedRowInfo = insertedRowInfo,
                         patchedRowIds = patchedRowIds,
+                        textPatchedRowInfo = textPatchedRowInfo,
                         nowMs = nowCapturedAt,
                     )
                 } catch (_: Exception) {
@@ -543,6 +573,17 @@ class NotistarListenerService : NotificationListenerService() {
         val uri: Uri?,
         val isSelf: Boolean,
         val signature: String,
+        val isMediaPlaceholder: Boolean = false,
+    )
+
+    private data class RawMessagingItem(
+        val originalIndex: Int,
+        val sender: String?,
+        val rawText: String?,
+        val timeMs: Long,
+        var mimeType: String?,
+        var uri: Uri?,
+        val isSelf: Boolean,
     )
 
     @Suppress("DEPRECATION")
@@ -572,9 +613,7 @@ class NotistarListenerService : NotificationListenerService() {
         val selfPersonName = selfPerson?.name?.toString()?.trim()
         val selfPersonKey = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) selfPerson?.key?.trim() else null
 
-        val cleanTitle = stripMessageCountSuffix(conversationTitle ?: rawTitle).orEmpty()
-        val entries = ArrayList<MessagingEntry>(parcelables.size)
-
+        val rawItems = ArrayList<RawMessagingItem>(parcelables.size)
         for (i in parcelables.indices) {
             val bundle = parcelables[i] as? Bundle ?: continue
             val mimeType = bundle.getString("type")?.trim()?.takeIf { it.isNotEmpty() }
@@ -583,12 +622,8 @@ class NotistarListenerService : NotificationListenerService() {
             } else {
                 bundle.getParcelable("uri")
             }
-            val rawMsgText = bundle.getCharSequence("text")?.toString()?.trim()
-            val msgText = when {
-                !rawMsgText.isNullOrEmpty() -> rawMsgText
-                uri != null -> if (mimeType?.contains("webp", ignoreCase = true) == true) "Sticker" else "📷 Photo"
-                else -> continue
-            }
+            val rawMsgText = bundle.getCharSequence("text")?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+            if (rawMsgText == null && uri == null) continue
 
             var sender = bundle.getCharSequence("sender")?.toString()?.trim()?.takeIf { it.isNotEmpty() }
             var senderPersonKey: String? = null
@@ -612,25 +647,80 @@ class NotistarListenerService : NotificationListenerService() {
                 (sender != null && sender.equals("You", ignoreCase = true))
 
             val timeMs = bundle.getLong("time", 0L).let { if (it > 1_500_000_000_000L) it else 0L }
+            rawItems.add(
+                RawMessagingItem(
+                    originalIndex = i,
+                    sender = sender,
+                    rawText = rawMsgText,
+                    timeMs = timeMs,
+                    mimeType = mimeType,
+                    uri = uri,
+                    isSelf = isSelf,
+                )
+            )
+        }
+
+        if (rawItems.isEmpty()) return emptyList()
+
+        // Merge Instagram/WhatsApp split media attachments (empty-text URI message adjacent to text label)
+        // so 1 shared reel/photo stays 1 card carrying its thumbnail instead of spawning a spare '📷 Photo'.
+        val consumed = BooleanArray(rawItems.size)
+        fun canPairMediaAndText(mediaItem: RawMessagingItem, textItem: RawMessagingItem): Boolean {
+            if (textItem.rawText.isNullOrEmpty() || textItem.uri != null) return false
+            if (mediaItem.isSelf != textItem.isSelf) return false
+            val sameSender = mediaItem.sender.isNullOrEmpty() ||
+                textItem.sender.isNullOrEmpty() ||
+                mediaItem.sender.equals(textItem.sender, ignoreCase = true)
+            if (!sameSender) return false
+            return mediaItem.timeMs == 0L ||
+                textItem.timeMs == 0L ||
+                kotlin.math.abs(mediaItem.timeMs - textItem.timeMs) <= 5000L
+        }
+
+        for (i in rawItems.indices) {
+            if (consumed[i]) continue
+            val item = rawItems[i]
+            if (!item.rawText.isNullOrEmpty() || item.uri == null) continue
+            if (i + 1 < rawItems.size && !consumed[i + 1] && canPairMediaAndText(item, rawItems[i + 1])) {
+                rawItems[i + 1].uri = item.uri
+                rawItems[i + 1].mimeType = item.mimeType ?: rawItems[i + 1].mimeType
+                consumed[i] = true
+            } else if (i - 1 >= 0 && !consumed[i - 1] && canPairMediaAndText(item, rawItems[i - 1])) {
+                rawItems[i - 1].uri = item.uri
+                rawItems[i - 1].mimeType = item.mimeType ?: rawItems[i - 1].mimeType
+                consumed[i] = true
+            }
+        }
+
+        val cleanTitle = stripMessageCountSuffix(conversationTitle ?: rawTitle).orEmpty()
+        val entries = ArrayList<MessagingEntry>(rawItems.size)
+        for (i in rawItems.indices) {
+            if (consumed[i]) continue
+            val item = rawItems[i]
+            val isPlaceholder = item.rawText.isNullOrEmpty()
+            val msgText = item.rawText
+                ?: if (item.mimeType?.contains("webp", ignoreCase = true) == true) "Sticker" else "📷 Photo"
+            val sender = item.sender
             val showSenderPrefix = sender != null && (
                 isGroupConversation ||
                     !conversationTitle.isNullOrEmpty() ||
                     (cleanTitle.isNotEmpty() && !sender.equals(cleanTitle, ignoreCase = true))
                 )
             val formattedBody = if (showSenderPrefix) "$sender: $msgText" else msgText
-            val signature = "$timeMs|${sender.orEmpty()}|$msgText"
+            val signature = "${item.timeMs}|${sender.orEmpty()}|$msgText"
 
             entries.add(
                 MessagingEntry(
-                    localIndex = i,
+                    localIndex = item.originalIndex,
                     sender = sender,
                     text = msgText,
                     formattedBody = formattedBody,
-                    timeMs = timeMs,
-                    mimeType = mimeType,
-                    uri = uri,
-                    isSelf = isSelf,
+                    timeMs = item.timeMs,
+                    mimeType = item.mimeType,
+                    uri = item.uri,
+                    isSelf = item.isSelf,
                     signature = signature,
+                    isMediaPlaceholder = isPlaceholder,
                 )
             )
         }
@@ -675,7 +765,12 @@ class NotistarListenerService : NotificationListenerService() {
             lower.contains("📷") ||
             lower.contains("🖼") ||
             lower.contains("photo") ||
-            lower.contains("image")
+            lower.contains("image") ||
+            lower.contains("reel") ||
+            lower.contains("video") ||
+            lower.contains("post") ||
+            lower.contains("story") ||
+            lower.contains("clip")
     }
 
     private fun isTransientOngoingSyncNoise(

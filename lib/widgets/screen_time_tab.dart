@@ -81,6 +81,53 @@ class _ScreenTimeTabState extends State<ScreenTimeTab> {
     return '${widget.selectedDayOffset} days ago';
   }
 
+  static const _shortMonths = [
+    'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+    'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+  ];
+
+  bool _isViewingCurrentWeek() {
+    if (widget.selectedDayOffset <= 0) return true;
+    final days = widget.report.dailyTotals;
+    if (days.any((d) => d.dayOffset <= 0)) return true;
+    if (days.isNotEmpty) return false;
+    return widget.selectedDayOffset < 7;
+  }
+
+  String _weekRangeLabel() {
+    final days = widget.report.dailyTotals;
+    int sunMs = 0;
+    int satMs = 0;
+    if (days.length >= 7 && days.first.dayStartMs > 0 && days.last.dayStartMs > 0) {
+      sunMs = days.first.dayStartMs;
+      satMs = days.last.dayStartMs;
+    } else if (widget.report.dayStartMs > 0) {
+      final d = DateTime.fromMillisecondsSinceEpoch(widget.report.dayStartMs);
+      final sinceSun = d.weekday % 7; // DateTime.sunday == 7 -> 0, mon == 1 -> 1 ... sat == 6 -> 6
+      final sun = DateTime(d.year, d.month, d.day).subtract(Duration(days: sinceSun));
+      final sat = sun.add(const Duration(days: 6));
+      sunMs = sun.millisecondsSinceEpoch;
+      satMs = sat.millisecondsSinceEpoch;
+    }
+    if (sunMs <= 0 || satMs <= 0) return 'Sun – Sat';
+    final s = DateTime.fromMillisecondsSinceEpoch(sunMs);
+    final e = DateTime.fromMillisecondsSinceEpoch(satMs);
+    final sMonth = _shortMonths[s.month - 1];
+    final eMonth = _shortMonths[e.month - 1];
+    if (s.month == e.month) {
+      return '$sMonth ${s.day}–${e.day}';
+    }
+    return '$sMonth ${s.day}–$eMonth ${e.day}';
+  }
+
+  void _navigateWeek(int deltaWeeks) {
+    if (deltaWeeks < 0) {
+      widget.onSelectDayOffset(widget.selectedDayOffset + 7);
+    } else if (!_isViewingCurrentWeek()) {
+      widget.onSelectDayOffset(math.max(0, widget.selectedDayOffset - 7));
+    }
+  }
+
   int _computeSevenDayAverageMs() {
     // Exclude partial Today when completed previous days exist so morning sessions don't skew baseline.
     final completedPast = widget.report.dailyTotals
@@ -1162,25 +1209,110 @@ class _ScreenTimeTabState extends State<ScreenTimeTab> {
               Expanded(
                 child: report.dailyTotals.isEmpty
                     ? const SizedBox.shrink()
-                    : SizedBox(
-                        height: 122,
-                        child: Row(
-                          crossAxisAlignment: CrossAxisAlignment.end,
-                          children: [
-                            for (final day in report.dailyTotals)
-                              Expanded(
-                                child: _DayBarItem(
-                                  day: day,
-                                  maxMs: maxDailyMs,
-                                  selected:
-                                      day.dayOffset == widget.selectedDayOffset,
-                                  overGoal: hasGoal && day.totalMs > goalMs,
-                                  onTap: () =>
-                                      widget.onSelectDayOffset(day.dayOffset),
+                    : Builder(
+                        builder: (context) {
+                          final canGoNextWeek = !_isViewingCurrentWeek();
+                          return GestureDetector(
+                            behavior: HitTestBehavior.opaque,
+                            onHorizontalDragEnd: (details) {
+                              final v = details.primaryVelocity ?? 0;
+                              if (v > 150) {
+                                _navigateWeek(-1);
+                              } else if (v < -150 && canGoNextWeek) {
+                                _navigateWeek(1);
+                              }
+                            },
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Row(
+                                  children: [
+                                    IconButton(
+                                      tooltip: 'Previous week',
+                                      onPressed: () => _navigateWeek(-1),
+                                      style: IconButton.styleFrom(
+                                        tapTargetSize:
+                                            MaterialTapTargetSize.shrinkWrap,
+                                        padding: EdgeInsets.zero,
+                                        minimumSize: const Size(22, 22),
+                                        fixedSize: const Size(22, 22),
+                                      ),
+                                      icon: Icon(
+                                        Icons.chevron_left_rounded,
+                                        size: 16,
+                                        color: ns.inkSecondary,
+                                      ),
+                                    ),
+                                    Expanded(
+                                      child: Text(
+                                        _weekRangeLabel(),
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        textAlign: TextAlign.center,
+                                        style: TextStyle(
+                                          fontSize: 10.5,
+                                          fontWeight: FontWeight.w700,
+                                          color: ns.inkSecondary,
+                                          fontFeatures: _tabular,
+                                        ),
+                                      ),
+                                    ),
+                                    IconButton(
+                                      tooltip: 'Next week',
+                                      onPressed: canGoNextWeek
+                                          ? () => _navigateWeek(1)
+                                          : null,
+                                      style: IconButton.styleFrom(
+                                        tapTargetSize:
+                                            MaterialTapTargetSize.shrinkWrap,
+                                        padding: EdgeInsets.zero,
+                                        minimumSize: const Size(22, 22),
+                                        fixedSize: const Size(22, 22),
+                                      ),
+                                      icon: Icon(
+                                        Icons.chevron_right_rounded,
+                                        size: 16,
+                                        color: canGoNextWeek
+                                            ? ns.inkSecondary
+                                            : ns.inkTertiary.withValues(
+                                                alpha: 0.35,
+                                              ),
+                                      ),
+                                    ),
+                                  ],
                                 ),
-                              ),
-                          ],
-                        ),
+                                const SizedBox(height: 4),
+                                SizedBox(
+                                  height: 102,
+                                  child: Row(
+                                    crossAxisAlignment: CrossAxisAlignment.end,
+                                    children: [
+                                      for (final day in report.dailyTotals)
+                                        Expanded(
+                                          child: _DayBarItem(
+                                            day: day,
+                                            maxMs: maxDailyMs,
+                                            selected: !day.isFuture &&
+                                                day.dayOffset ==
+                                                    widget.selectedDayOffset,
+                                            overGoal: hasGoal &&
+                                                !day.isFuture &&
+                                                day.totalMs > goalMs,
+                                            onTap: day.isFuture
+                                                ? null
+                                                : () => widget
+                                                    .onSelectDayOffset(
+                                                    day.dayOffset,
+                                                  ),
+                                          ),
+                                        ),
+                                    ],
+                                  ),
+                                ),
+                              ],
+                            ),
+                          );
+                        },
                       ),
               ),
             ],
@@ -3131,67 +3263,94 @@ class _DayBarItem extends StatelessWidget {
   final int maxMs;
   final bool selected;
   final bool overGoal;
-  final VoidCallback onTap;
+  final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
     final ns = context.nsColors;
-    const trackHeight = 90.0;
-    final ratio = maxMs > 0 ? (day.totalMs / maxMs).clamp(0.0, 1.0) : 0.0;
-    final barHeight =
-        day.totalMs <= 0 ? 8.0 : math.max(12.0, ratio * trackHeight);
+    const trackHeight = 76.0;
+    final isFuture = day.isFuture;
+    final ratio =
+        !isFuture && maxMs > 0 ? (day.totalMs / maxMs).clamp(0.0, 1.0) : 0.0;
+    final barHeight = isFuture
+        ? 0.0
+        : (day.totalMs <= 0 ? 6.0 : math.max(10.0, ratio * trackHeight));
     final activeColor = overGoal ? ns.redInk : ns.accentPrimary;
 
-    return GestureDetector(
-      onTap: onTap,
-      behavior: HitTestBehavior.opaque,
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.end,
-        children: [
-          Container(
-            width: 12,
-            height: trackHeight,
-            decoration: BoxDecoration(
-              color: ns.surfaceInput,
-              borderRadius: BorderRadius.circular(999),
-            ),
-            alignment: Alignment.bottomCenter,
-            child: AnimatedContainer(
-              duration: const Duration(milliseconds: 220),
-              width: 12,
-              height: barHeight,
-              decoration: BoxDecoration(
-                color: selected
-                    ? activeColor
-                    : (day.totalMs > 0
-                        ? activeColor.withValues(alpha: 0.34)
-                        : Colors.transparent),
-                borderRadius: BorderRadius.circular(999),
-                boxShadow: selected && ns.isDark
-                    ? [
-                        BoxShadow(
-                          color: ns.accentGlow,
-                          blurRadius: 10,
-                        ),
-                      ]
-                    : null,
-              ),
+    final barContent = Column(
+      mainAxisAlignment: MainAxisAlignment.end,
+      children: [
+        Container(
+          width: 12,
+          height: trackHeight,
+          decoration: BoxDecoration(
+            color: isFuture
+                ? ns.surfaceInput.withValues(alpha: 0.35)
+                : ns.surfaceInput,
+            borderRadius: BorderRadius.circular(999),
+          ),
+          alignment: Alignment.bottomCenter,
+          child: isFuture
+              ? const SizedBox.shrink()
+              : AnimatedContainer(
+                  duration: const Duration(milliseconds: 220),
+                  width: 12,
+                  height: barHeight,
+                  decoration: BoxDecoration(
+                    color: selected
+                        ? activeColor
+                        : (day.totalMs > 0
+                            ? activeColor.withValues(alpha: 0.34)
+                            : ns.borderHighlight.withValues(alpha: 0.45)),
+                    borderRadius: BorderRadius.circular(999),
+                    boxShadow: selected && ns.isDark
+                        ? [
+                            BoxShadow(
+                              color: ns.accentGlow,
+                              blurRadius: 10,
+                            ),
+                          ]
+                        : null,
+                  ),
+                ),
+        ),
+        const SizedBox(height: 5),
+        FittedBox(
+          fit: BoxFit.scaleDown,
+          child: Text(
+            day.label,
+            maxLines: 1,
+            style: TextStyle(
+              fontSize: 10.5,
+              fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+              color: isFuture
+                  ? ns.inkTertiary.withValues(alpha: 0.45)
+                  : (selected ? activeColor : ns.inkSecondary),
             ),
           ),
-          const SizedBox(height: 6),
-          FittedBox(
-            fit: BoxFit.scaleDown,
-            child: Text(
-              day.label,
-              maxLines: 1,
-              style: TextStyle(
-                fontSize: 10.5,
-                fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
-                color: selected ? activeColor : ns.inkSecondary,
-              ),
-            ),
-          ),
-        ],
+        ),
+      ],
+    );
+
+    if (isFuture || onTap == null) {
+      return barContent;
+    }
+
+    final mins = day.totalMs ~/ 60000;
+    final hrs = mins ~/ 60;
+    final remMins = mins % 60;
+    final tipDuration = day.totalMs <= 0
+        ? '0m'
+        : (hrs > 0
+            ? (remMins > 0 ? '${hrs}h ${remMins}m' : '${hrs}h')
+            : '${mins}m');
+
+    return Tooltip(
+      message: '${day.label}: $tipDuration',
+      child: GestureDetector(
+        onTap: onTap,
+        behavior: HitTestBehavior.opaque,
+        child: barContent,
       ),
     );
   }

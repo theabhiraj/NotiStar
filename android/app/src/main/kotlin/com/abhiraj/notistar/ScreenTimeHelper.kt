@@ -458,18 +458,25 @@ object ScreenTimeHelper {
             syncRecentUsageEventsToDb(context, now, force = true)
         }
 
-        // Build 7-day bar window ending on Today if within last 7 days, or ending on selectedStart for older dates.
-        val barAnchorStart = if (computedOffset < 7) todayStart else selectedStart
+        // Build strict Sunday -> Saturday week bar window containing selectedStart;
+        // future days (> todayStart) stay blank with dayOffset < 0.
+        val weekCal = Calendar.getInstance().apply { timeInMillis = selectedStart }
+        val daysSinceSunday =
+            (weekCal.get(Calendar.DAY_OF_WEEK) - Calendar.SUNDAY + 7) % 7
+        val weekSundayStart = addCalendarDays(selectedStart, -daysSinceSunday)
         val dayStarts = LongArray(7)
         val dayEnds = LongArray(7)
         for (idx in 0 until 7) {
-            val daysBeforeAnchor = 6 - idx
-            val start = addCalendarDays(barAnchorStart, -daysBeforeAnchor)
+            val start = addCalendarDays(weekSundayStart, idx)
             dayStarts[idx] = start
-            dayEnds[idx] = if (start == todayStart) now else (addCalendarDays(start, 1) - 1L)
+            dayEnds[idx] = when {
+                start > todayStart -> start
+                start == todayStart -> now
+                else -> addCalendarDays(start, 1) - 1L
+            }
         }
 
-        val ignored = NotistarPrefs.getIgnoredPackages(context)
+        val ignored = NotistarPrefs.getEffectiveIgnoredPackagesForFeed(context)
         val dbHelper = NotificationDatabaseHelper.getInstance(context)
         val notifCountsByPkg = dbHelper.getNotificationCountsByPackage(
             fromMs = selectedStart,
@@ -505,9 +512,9 @@ object ScreenTimeHelper {
         fun isTrackableApp(pkg: String?): Boolean =
             isTrackableAppInternal(pm, homePackages, trackableCache, pkg)
 
-        // Query persisted sessions & unlocks in one DB round-trip covering both selected day & 7-day window.
+        // Query persisted sessions & unlocks in one DB round-trip covering both selected day & weekly window.
         val queryWindowStart = minOf(dayStarts[0], selectedStart)
-        val queryWindowEnd = maxOf(dayEnds[6], selectedEnd)
+        val queryWindowEnd = minOf(now, maxOf(dayEnds[6], selectedEnd))
         val allSessionsInWindow = dbHelper.queryScreenSessions(queryWindowStart, queryWindowEnd)
         val allUnlocksInWindow = dbHelper.queryScreenUnlocks(queryWindowStart, queryWindowEnd)
 
@@ -613,7 +620,7 @@ object ScreenTimeHelper {
                 continue
             }
             for (idx in 0 until 7) {
-                if (s.endAt <= dayStarts[idx] || s.startAt >= dayEnds[idx]) continue
+                if (dayStarts[idx] > todayStart || s.endAt <= dayStarts[idx] || s.startAt >= dayEnds[idx]) continue
                 val clippedStart = maxOf(s.startAt, dayStarts[idx])
                 val clippedEnd = minOf(s.endAt, dayEnds[idx])
                 if (clippedEnd - clippedStart >= 1000L) {
@@ -622,11 +629,15 @@ object ScreenTimeHelper {
             }
         }
         for (idx in 0 until 7) {
-            dailyTotalMs[idx] = sumMergedIntervals(mergeTimeIntervals(dailyIntervals[idx]))
+            dailyTotalMs[idx] = if (dayStarts[idx] > todayStart) {
+                0L
+            } else {
+                sumMergedIntervals(mergeTimeIntervals(dailyIntervals[idx]))
+            }
         }
         for (ts in allUnlocksInWindow) {
             for (idx in 0 until 7) {
-                if (ts in dayStarts[idx]..dayEnds[idx]) {
+                if (dayStarts[idx] <= todayStart && ts in dayStarts[idx]..dayEnds[idx]) {
                     dailyUnlocks[idx] += 1
                 }
             }
@@ -636,6 +647,7 @@ object ScreenTimeHelper {
         val globalDeletedRanges = NotistarPrefs.getScreenDeletedRanges(context)
         val pkgDeletedRanges = NotistarPrefs.getScreenDeletedRangesByPackage(context)
         for (idx in 0 until 7) {
+            if (dayStarts[idx] > todayStart) continue
             val dayDeleted = deletedBeforeMs > dayStarts[idx] ||
                 globalDeletedRanges.any { (s, e) -> e >= dayStarts[idx] && s <= dayEnds[idx] }
             if (dailyTotalMs[idx] == 0L && usageStatsManager != null && !dayDeleted) {
@@ -687,22 +699,17 @@ object ScreenTimeHelper {
         }
 
         val dayFmt = SimpleDateFormat("EEE", Locale.getDefault())
-        val shortDateFmt = SimpleDateFormat("d/M", Locale.getDefault())
         val dailyList = ArrayList<Map<String, Any?>>(7)
         for (idx in 0 until 7) {
-            val offsetFromToday = daysBetweenCalendarDays(dayStarts[idx], todayStart).coerceAtLeast(0)
-            val label = when {
-                dayStarts[idx] == todayStart -> "Today"
-                computedOffset >= 7 -> shortDateFmt.format(Date(dayStarts[idx]))
-                else -> dayFmt.format(Date(dayStarts[idx]))
-            }
+            val isFuture = dayStarts[idx] > todayStart
+            val offsetFromToday = signedDaysBetweenCalendarDays(dayStarts[idx], todayStart)
             dailyList.add(
                 mapOf(
                     "dayOffset" to offsetFromToday,
                     "dayStartMs" to dayStarts[idx],
-                    "label" to label,
-                    "totalMs" to dailyTotalMs[idx],
-                    "unlockCount" to dailyUnlocks[idx]
+                    "label" to dayFmt.format(Date(dayStarts[idx])),
+                    "totalMs" to if (isFuture) 0L else dailyTotalMs[idx],
+                    "unlockCount" to if (isFuture) 0 else dailyUnlocks[idx]
                 )
             )
         }
@@ -816,6 +823,14 @@ object ScreenTimeHelper {
         return ((laterDayStartMs - earlierDayStartMs + (12L * HOUR_MS)) / DAY_MS).toInt()
     }
 
+    private fun signedDaysBetweenCalendarDays(earlierDayStartMs: Long, laterDayStartMs: Long): Int {
+        return if (laterDayStartMs >= earlierDayStartMs) {
+            ((laterDayStartMs - earlierDayStartMs + (12L * HOUR_MS)) / DAY_MS).toInt()
+        } else {
+            -((earlierDayStartMs - laterDayStartMs + (12L * HOUR_MS)) / DAY_MS).toInt()
+        }
+    }
+
     private fun emptyReport(
         usageAccessGranted: Boolean,
         appBlockerEnabled: Boolean,
@@ -832,12 +847,12 @@ object ScreenTimeHelper {
         val dayFmt = SimpleDateFormat("EEE", Locale.getDefault())
         val dailyList = ArrayList<Map<String, Any?>>(7)
         for (idx in 0 until 7) {
-            val offsetFromToday = daysBetweenCalendarDays(dayStarts[idx], todayStart).coerceAtLeast(0)
+            val offsetFromToday = signedDaysBetweenCalendarDays(dayStarts[idx], todayStart)
             dailyList.add(
                 mapOf(
                     "dayOffset" to offsetFromToday,
                     "dayStartMs" to dayStarts[idx],
-                    "label" to if (dayStarts[idx] == todayStart) "Today" else dayFmt.format(Date(dayStarts[idx])),
+                    "label" to dayFmt.format(Date(dayStarts[idx])),
                     "totalMs" to 0L,
                     "unlockCount" to 0
                 )

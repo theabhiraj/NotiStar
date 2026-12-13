@@ -700,6 +700,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
     await widget.onChanged();
   }
 
+  Future<void> _setSystemUiMode(String mode) async {
+    if (mode == _settings.systemUiMode) return;
+    final updated = await widget.api.updateSettings(systemUiMode: mode);
+    if (!mounted) return;
+    setState(() => _settings = updated);
+    await Future.wait([_reload(), widget.onChanged()]);
+  }
+
   Future<void> _handleExportJson() async {
     try {
       final res = await widget.api.exportJson();
@@ -974,18 +982,86 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ),
                 Divider(height: 1, indent: 16, endIndent: 16, color: ns.borderHairline),
                 SwitchListTile(
-                  title: const Text("Show 'System UI' tag"),
+                  title: const Text('Show tags'),
                   subtitle: const Text(
-                    'Show the System UI badge on Android system cards',
+                    'Display status tags like Call, Deleted, Ongoing, and System UI on cards',
                   ),
-                  value: _settings.showSystemUiTag,
+                  value: _settings.showTags,
                   onChanged: (val) async {
                     final updated = await widget.api.updateSettings(
-                      showSystemUiTag: val,
+                      showTags: val,
                     );
                     if (mounted) setState(() => _settings = updated);
                     await widget.onChanged();
                   },
+                ),
+                Divider(height: 1, indent: 16, endIndent: 16, color: ns.borderHairline),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 12, 16, 14),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'System UI notifications',
+                        style: TextStyle(
+                          fontSize: 15.5,
+                          fontWeight: FontWeight.w500,
+                          color: ns.inkPrimary,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        switch (_settings.systemUiMode) {
+                          'on' => 'Captured and shown in Feed',
+                          'mute' =>
+                            'Hidden from Feed, viewable in Muted apps',
+                          _ => 'Not captured or saved',
+                        },
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          color: ns.inkSecondary,
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      Container(
+                        padding: const EdgeInsets.all(4),
+                        decoration: BoxDecoration(
+                          color: ns.surfaceInput,
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(color: ns.borderHairline),
+                        ),
+                        child: Row(
+                          children: [
+                            for (final opt in const [
+                              (
+                                key: 'off',
+                                label: 'Off',
+                                icon: Icons.block_rounded,
+                              ),
+                              (
+                                key: 'on',
+                                label: 'On',
+                                icon: Icons.visibility_outlined,
+                              ),
+                              (
+                                key: 'mute',
+                                label: 'Mute',
+                                icon: Icons.notifications_off_outlined,
+                              ),
+                            ])
+                              Expanded(
+                                child: _ThemeOptionPill(
+                                  label: opt.label,
+                                  icon: opt.icon,
+                                  selected: _settings.systemUiMode == opt.key,
+                                  onTap: () => _setSystemUiMode(opt.key),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
                 // Capture incoming notifications stays enabled by default;
                 // uncomment below along with Keep-alive if manual toggling is needed later:

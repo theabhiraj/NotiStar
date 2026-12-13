@@ -381,7 +381,8 @@ class CaptureSettings {
     this.blockedCapturePackages = const {},
     this.defaultFeedFilter = 'all',
     this.showNoOngoingFilter = false,
-    this.showSystemUiTag = false,
+    this.showTags = true,
+    this.systemUiMode = 'off',
     this.themeMode = 'system',
   });
 
@@ -392,7 +393,8 @@ class CaptureSettings {
   final Set<String> blockedCapturePackages;
   final String defaultFeedFilter;
   final bool showNoOngoingFilter;
-  final bool showSystemUiTag;
+  final bool showTags;
+  final String systemUiMode;
   final String themeMode;
 
   static const defaults = CaptureSettings(
@@ -403,9 +405,21 @@ class CaptureSettings {
     blockedCapturePackages: {},
     defaultFeedFilter: 'all',
     showNoOngoingFilter: false,
-    showSystemUiTag: false,
+    showTags: true,
+    systemUiMode: 'off',
     themeMode: 'system',
   );
+
+  static String normalizeSystemUiMode(String? value) {
+    switch (value) {
+      case 'on':
+      case 'off':
+      case 'mute':
+        return value!;
+      default:
+        return 'off';
+    }
+  }
 
   static String normalizeThemeMode(String? value) {
     switch (value) {
@@ -428,7 +442,7 @@ class CaptureSettings {
             .toSet() ??
         <String>{};
     final showNoOngoing = map['showNoOngoingFilter'] == true;
-    final showSysTag = map['showSystemUiTag'] == true;
+    final showTags = map['showTags'] != false;
     final parsedDefault = FeedSearchFilters.normalizeDefaultFilter(
       map['defaultFeedFilter'] as String?,
     );
@@ -443,7 +457,8 @@ class CaptureSettings {
               ? 'all'
               : parsedDefault,
       showNoOngoingFilter: showNoOngoing,
-      showSystemUiTag: showSysTag,
+      showTags: showTags,
+      systemUiMode: normalizeSystemUiMode(map['systemUiMode'] as String?),
       themeMode: normalizeThemeMode(map['themeMode'] as String?),
     );
   }
@@ -641,6 +656,8 @@ class ScreenTimeDailyTotal {
   final String label;
   final int totalMs;
   final int unlockCount;
+
+  bool get isFuture => dayOffset < 0;
 
   factory ScreenTimeDailyTotal.fromMap(Map<dynamic, dynamic> map) {
     return ScreenTimeDailyTotal(
