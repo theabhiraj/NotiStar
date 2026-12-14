@@ -18,10 +18,12 @@ class FakeNotistarApi implements NotistarApi {
     required this.status,
     List<NotificationRecord>? initialRecords,
     this.screenTimeReportBuilder,
-  }) : _records = List.of(initialRecords ?? []);
+    CaptureSettings? initialSettings,
+  })  : _records = List.of(initialRecords ?? []),
+        settings = initialSettings ?? CaptureSettings.defaults;
 
   ServiceStatus status;
-  CaptureSettings settings = CaptureSettings.defaults;
+  CaptureSettings settings;
   int moveTaskToBackCalls = 0;
   int openUsageAccessSettingsCalls = 0;
   int openAccessibilitySettingsCalls = 0;
@@ -94,8 +96,9 @@ class FakeNotistarApi implements NotistarApi {
     };
 
     final filtered = _records.where((r) {
-      if (!includeMuted && settings.ignoredPackages.contains(r.packageName)) {
-        return false;
+      if (!includeMuted) {
+        if (settings.ignoredPackages.contains(r.packageName)) return false;
+        if (r.isSystemUi && settings.systemUiMode != 'on') return false;
       }
       if (starredOnly && !r.isStarred) return false;
       if (targetPkgs.isNotEmpty && !targetPkgs.contains(r.packageName)) {
@@ -206,7 +209,9 @@ class FakeNotistarApi implements NotistarApi {
     for (final r in _records) {
       final muted = settings.ignoredPackages.contains(r.packageName);
       if (onlyMuted && !muted) continue;
-      if (!onlyMuted && muted) continue;
+      if (!onlyMuted && (muted || (r.isSystemUi && settings.systemUiMode != 'on'))) {
+        continue;
+      }
       grouped.putIfAbsent(r.packageName, () => []).add(r);
     }
     return grouped.entries.map((entry) {
@@ -983,6 +988,13 @@ void main() {
         androidSdkInt: 34,
         manufacturer: 'Samsung',
         model: 'Galaxy',
+      ),
+      initialSettings: const CaptureSettings(
+        captureEnabled: true,
+        keepAliveEnabled: false,
+        dedupWindowMs: 1000,
+        ignoredPackages: {},
+        systemUiMode: 'on',
       ),
       initialRecords: [
         NotificationRecord(
@@ -3845,6 +3857,13 @@ void main() {
         manufacturer: 'Google',
         model: 'Pixel',
       ),
+      initialSettings: const CaptureSettings(
+        captureEnabled: true,
+        keepAliveEnabled: false,
+        dedupWindowMs: 1000,
+        ignoredPackages: {},
+        systemUiMode: 'on',
+      ),
       initialRecords: [sysUiActive, whatsappDismissed],
     );
     await tester.pumpWidget(NotistarApp(api: api));
@@ -4181,6 +4200,9 @@ void main() {
     await tester.pumpWidget(NotistarApp(api: api));
     await tester.pumpAndSettle();
 
+    // Off hides even pre-existing System UI notifications on Feed
+    expect(find.text('Charging slowly'), findsNothing);
+
     await tester.tap(find.byTooltip('Settings'));
     await tester.pumpAndSettle();
 
@@ -4199,6 +4221,21 @@ void main() {
     await tester.pumpAndSettle();
     expect(api.settings.systemUiMode, 'on');
     expect(find.text('Captured and shown in Feed'), findsOneWidget);
+
+    // Verify back on Feed reveals System UI card when On
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    expect(find.text('Charging slowly'), findsOneWidget);
+
+    await tester.tap(find.byTooltip('Settings'));
+    await tester.pumpAndSettle();
+    await tester.scrollUntilVisible(
+      find.text('System UI notifications'),
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.ensureVisible(find.text('Mute'));
+    await tester.pumpAndSettle();
 
     // Choose Mute (Not in Feed, shown in Muted apps)
     await tester.tap(find.text('Mute'));
@@ -4315,5 +4352,87 @@ void main() {
     );
     expect(find.text('rushikesh pardeshi: 📷 Photo'), findsNothing);
     expect(find.byType(Image), findsOneWidget);
+  });
+
+  testWidgets(
+      'Muted apps resolves System UI label with 0 notifications and Screen Time honors rollingSevenDayAvgMs on Sunday',
+      (WidgetTester tester) async {
+    final sunToday = DateTime(2026, 12, 13).millisecondsSinceEpoch;
+    final api = FakeNotistarApi(
+      status: const ServiceStatus(
+        notificationAccessGranted: true,
+        listenerConnected: true,
+        batteryOptimizationIgnored: true,
+        keepAliveRunning: true,
+        postNotificationsGranted: true,
+        callLogGranted: true,
+        androidSdkInt: 36,
+        manufacturer: 'Google',
+        model: 'Pixel',
+      ),
+      screenTimeReportBuilder: (dayOffset) => ScreenTimeReport(
+        usageAccessGranted: true,
+        appBlockerEnabled: true,
+        dayOffset: dayOffset,
+        dayStartMs: sunToday,
+        dayEndMs: sunToday + 3600000,
+        totalScreenTimeMs: 60 * 60000,
+        unlockCount: 10,
+        launchCount: 4,
+        notificationCount: 0,
+        rollingSevenDayAvgMs: 120 * 60000,
+        dailyTotals: [
+          ScreenTimeDailyTotal(
+            dayOffset: 0,
+            dayStartMs: sunToday,
+            label: 'Sun',
+            totalMs: 60 * 60000,
+            unlockCount: 10,
+          ),
+        ],
+        hourlyMs: List<int>.filled(24, 0),
+        apps: const [],
+      ),
+    );
+    addTearDown(api.dispose);
+
+    await tester.pumpWidget(NotistarApp(api: api));
+    await tester.pumpAndSettle();
+
+    // Screen Time shows real rolling 7-day average (2h) rather than Today's 1h on Sunday
+    await tester.tap(find.text('Screen Time'));
+    await tester.pumpAndSettle();
+    expect(find.text('7-day average: 2h'), findsOneWidget);
+    expect(find.text('↓ 50% vs avg'), findsOneWidget);
+
+    // Return to Feed -> Settings -> set System UI to Mute with 0 stored System UI records
+    await tester.tap(find.text('Feed'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Settings'));
+    await tester.pumpAndSettle();
+    await tester.scrollUntilVisible(
+      find.text('System UI notifications'),
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.ensureVisible(find.text('Mute'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Mute'));
+    await tester.pumpAndSettle();
+
+    await tester.scrollUntilVisible(
+      find.text('Muted apps (1)'),
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.ensureVisible(find.text('Muted apps (1)'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Muted apps (1)'));
+    await tester.pumpAndSettle();
+
+    // Friendly "System UI" label shown instead of raw "com.android.systemui"
+    expect(find.text('System UI'), findsOneWidget);
+    expect(find.text('0 hidden notifications'), findsOneWidget);
+    expect(find.text('com.android.systemui'), findsNothing);
   });
 }

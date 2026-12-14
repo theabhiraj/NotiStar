@@ -751,6 +751,7 @@ class ScreenTimeReport {
     required this.launchCount,
     required this.notificationCount,
     this.dailyGoalMinutes = 0,
+    this.rollingSevenDayAvgMs,
     this.longestSessionMs = 0,
     this.longestSessionPackage,
     this.longestSessionAppName,
@@ -781,6 +782,7 @@ class ScreenTimeReport {
   final int launchCount;
   final int notificationCount;
   final int dailyGoalMinutes;
+  final int? rollingSevenDayAvgMs;
   final int longestSessionMs;
   final String? longestSessionPackage;
   final String? longestSessionAppName;
@@ -849,6 +851,7 @@ class ScreenTimeReport {
       launchCount: (map['launchCount'] as num?)?.toInt() ?? 0,
       notificationCount: (map['notificationCount'] as num?)?.toInt() ?? 0,
       dailyGoalMinutes: (map['dailyGoalMinutes'] as num?)?.toInt() ?? 0,
+      rollingSevenDayAvgMs: (map['rollingSevenDayAvgMs'] as num?)?.toInt(),
       longestSessionMs: (map['longestSessionMs'] as num?)?.toInt() ?? 0,
       longestSessionPackage: map['longestSessionPackage'] as String?,
       longestSessionAppName: map['longestSessionAppName'] as String?,

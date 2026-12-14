@@ -2457,6 +2457,18 @@ class NotificationDatabaseHelper private constructor(context: Context) :
                 }
             }
 
+            val affectedKeys = LinkedHashSet<String>()
+            val keySql = if (whereSql.isEmpty()) {
+                "SELECT DISTINCT $COL_NOTIFICATION_KEY FROM $TABLE_NOTIFICATIONS WHERE $COL_NOTIFICATION_KEY IS NOT NULL"
+            } else {
+                "SELECT DISTINCT $COL_NOTIFICATION_KEY FROM $TABLE_NOTIFICATIONS WHERE ($whereSql) AND $COL_NOTIFICATION_KEY IS NOT NULL"
+            }
+            db.rawQuery(keySql, args).use { cursor ->
+                while (cursor.moveToNext()) {
+                    cursor.getStringOrNull(0)?.takeIf { it.isNotBlank() }?.let { affectedKeys.add(it) }
+                }
+            }
+
             db.rawQuery(
                 "SELECT DISTINCT $COL_IMAGE_PATH FROM $TABLE_NOTIFICATIONS $fullWhere",
                 args
@@ -2472,6 +2484,11 @@ class NotificationDatabaseHelper private constructor(context: Context) :
                 if (whereSql.isEmpty()) null else whereSql,
                 if (whereSql.isEmpty()) null else args,
             )
+            if (whereSql.isEmpty()) {
+                db.delete(TABLE_THREAD_SNAPSHOTS, null, null)
+            } else {
+                reconcileThreadSnapshotsAfterDelete(db, affectedKeys)
+            }
             deleteUnusedImageFiles(db, imagePaths)
             db.setTransactionSuccessful()
         } finally {
@@ -2601,12 +2618,14 @@ class NotificationDatabaseHelper private constructor(context: Context) :
     fun deleteById(id: Long): Boolean {
         val db = writableDatabase
         val imagePaths = mutableListOf<String>()
+        var affectedKey: String? = null
         db.rawQuery(
             "SELECT $COL_NOTIFICATION_KEY, $COL_IMAGE_PATH FROM $TABLE_NOTIFICATIONS WHERE $COL_ID = ? LIMIT 1",
             arrayOf(id.toString())
         ).use { cursor ->
             if (cursor.moveToFirst()) {
                 val key = cursor.getStringOrNull(0)
+                affectedKey = key?.takeIf { it.isNotBlank() }
                 if (key != null && key.startsWith("call_log_")) {
                     db.execSQL(
                         "INSERT OR IGNORE INTO $TABLE_DELETED_CALL_KEYS($COL_NOTIFICATION_KEY) VALUES (?)",
@@ -2622,6 +2641,7 @@ class NotificationDatabaseHelper private constructor(context: Context) :
             arrayOf(id.toString())
         ) > 0
         if (ok) {
+            affectedKey?.let { reconcileThreadSnapshotsAfterDelete(db, setOf(it)) }
             deleteUnusedImageFiles(db, imagePaths)
         }
         return ok
@@ -2633,6 +2653,7 @@ class NotificationDatabaseHelper private constructor(context: Context) :
         val db = writableDatabase
         var deleted = 0
         val imagePaths = mutableListOf<String>()
+        val affectedKeys = LinkedHashSet<String>()
         db.beginTransaction()
         try {
             for (chunk in ids.chunked(200)) {
@@ -2644,6 +2665,7 @@ class NotificationDatabaseHelper private constructor(context: Context) :
                 ).use { cursor ->
                     while (cursor.moveToNext()) {
                         val key = cursor.getStringOrNull(0)
+                        key?.takeIf { it.isNotBlank() }?.let { affectedKeys.add(it) }
                         if (key != null && key.startsWith("call_log_")) {
                             db.execSQL(
                                 "INSERT OR IGNORE INTO $TABLE_DELETED_CALL_KEYS($COL_NOTIFICATION_KEY) VALUES (?)",
@@ -2659,12 +2681,59 @@ class NotificationDatabaseHelper private constructor(context: Context) :
                     args
                 )
             }
+            reconcileThreadSnapshotsAfterDelete(db, affectedKeys)
             deleteUnusedImageFiles(db, imagePaths)
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
         }
         return deleted
+    }
+
+    private fun reconcileThreadSnapshotsAfterDelete(db: SQLiteDatabase, affectedKeys: Set<String>) {
+        if (affectedKeys.isEmpty()) return
+        for (key in affectedKeys) {
+            val remainingIds = HashSet<Long>()
+            db.rawQuery(
+                "SELECT $COL_ID FROM $TABLE_NOTIFICATIONS WHERE $COL_NOTIFICATION_KEY = ?",
+                arrayOf(key)
+            ).use { cursor ->
+                while (cursor.moveToNext()) {
+                    remainingIds.add(cursor.getLong(0))
+                }
+            }
+            if (remainingIds.isEmpty()) {
+                db.delete(TABLE_THREAD_SNAPSHOTS, "$COL_NOTIFICATION_KEY = ?", arrayOf(key))
+                continue
+            }
+            val existing = loadThreadSnapshot(db, key)
+            if (existing.isEmpty()) continue
+            val kept = JSONArray()
+            for (entry in existing) {
+                if (entry.rowId > 0L && !remainingIds.contains(entry.rowId)) continue
+                kept.put(
+                    JSONObject().apply {
+                        put("sig", entry.sig)
+                        put("txt", entry.txt)
+                        put("fmt", entry.fmt)
+                        put("ts", entry.ts)
+                        put("rowId", entry.rowId)
+                        put("hasImg", entry.hasImg)
+                        put("placeholder", entry.placeholder)
+                    }
+                )
+            }
+            if (kept.length() == 0) {
+                db.delete(TABLE_THREAD_SNAPSHOTS, "$COL_NOTIFICATION_KEY = ?", arrayOf(key))
+            } else if (kept.length() != existing.size) {
+                val cv = ContentValues().apply {
+                    put(COL_NOTIFICATION_KEY, key)
+                    put(COL_SNAPSHOT_JSON, kept.toString())
+                    put(COL_UPDATED_AT, System.currentTimeMillis())
+                }
+                db.insertWithOnConflict(TABLE_THREAD_SNAPSHOTS, null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            }
+        }
     }
 
     @Synchronized
@@ -2805,7 +2874,7 @@ class NotificationDatabaseHelper private constructor(context: Context) :
                         if (appName.isBlank()) appName = packageName
                         if (postedAt <= 0L) postedAt = capturedAt
 
-                        val hashInput = "$packageName|${title.orEmpty()}|${text.orEmpty()}|${bigText.orEmpty()}"
+                        val hashInput = "$packageName|${title.orEmpty()}|${text.orEmpty()}|${bigText.orEmpty()}|"
                         val contentHash = MessageDigest.getInstance("SHA-256")
                             .digest(hashInput.toByteArray(Charsets.UTF_8))
                             .joinToString("") { "%02x".format(it) }
@@ -2813,10 +2882,25 @@ class NotificationDatabaseHelper private constructor(context: Context) :
                         val exists = db.rawQuery(
                             """
                             SELECT $COL_ID FROM $TABLE_NOTIFICATIONS
-                            WHERE $COL_PACKAGE_NAME = ? AND $COL_CAPTURED_AT = ? AND $COL_CONTENT_HASH = ?
+                            WHERE ($COL_PACKAGE_NAME = ? AND $COL_CAPTURED_AT = ? AND $COL_CONTENT_HASH = ?)
+                               OR ($COL_PACKAGE_NAME = ?
+                                   AND COALESCE($COL_TITLE, '') = ?
+                                   AND COALESCE($COL_TEXT, '') = ?
+                                   AND COALESCE($COL_BIG_TEXT, '') = ?
+                                   AND ($COL_CAPTURED_AT = ? OR $COL_POSTED_AT = ?))
                             LIMIT 1
                             """.trimIndent(),
-                            arrayOf(packageName, capturedAt.toString(), contentHash)
+                            arrayOf(
+                                packageName,
+                                capturedAt.toString(),
+                                contentHash,
+                                packageName,
+                                title.orEmpty(),
+                                text.orEmpty(),
+                                bigText.orEmpty(),
+                                capturedAt.toString(),
+                                postedAt.toString(),
+                            )
                         ).use { cursor -> cursor.moveToFirst() }
 
                         if (exists) {

@@ -242,7 +242,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   bool _isHiddenRecord(NotificationRecord record) {
     if (_settings.ignoredPackages.contains(record.packageName)) return true;
-    if (record.isSystemUi && _settings.systemUiMode == 'mute') return true;
+    if (record.isSystemUi && _settings.systemUiMode != 'on') return true;
     return false;
   }
 

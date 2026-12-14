@@ -118,10 +118,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<void> _openMutedAppsSheet() async {
-    final mutedSummaries = await widget.api.getAppSummaries(onlyMuted: true);
+    final results = await Future.wait([
+      widget.api.getAppSummaries(onlyMuted: true),
+      widget.api.getInstalledApps(),
+    ]);
     if (!mounted) return;
+    final mutedSummaries = results[0] as List<AppSummary>;
+    final installedApps = results[1] as List<ScreenTimeAppUsage>;
     final summaryByPkg = {
       for (final item in mutedSummaries) item.packageName: item,
+    };
+    final installedNameByPkg = {
+      for (final item in installedApps)
+        if (item.appName.isNotEmpty) item.packageName: item.appName,
     };
 
     await showModalBottomSheet<void>(
@@ -222,7 +231,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           itemBuilder: (ctx, idx) {
                             final pkg = muted[idx];
                             final summary = summaryByPkg[pkg];
-                            final appName = summary?.appName ?? pkg;
+                            final appName = (summary != null &&
+                                    summary.appName.isNotEmpty)
+                                ? summary.appName
+                                : (installedNameByPkg[pkg] ??
+                                    ((pkg == 'com.android.systemui' ||
+                                            pkg == 'android')
+                                        ? 'System UI'
+                                        : pkg));
                             final count = summary?.totalCount ?? 0;
                             final isCaptureBlocked =
                                 _settings.blockedCapturePackages.contains(pkg);

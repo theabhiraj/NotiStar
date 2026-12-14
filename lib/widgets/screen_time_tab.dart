@@ -129,6 +129,10 @@ class _ScreenTimeTabState extends State<ScreenTimeTab> {
   }
 
   int _computeSevenDayAverageMs() {
+    final rolling = widget.report.rollingSevenDayAvgMs;
+    if (rolling != null && rolling > 0) {
+      return rolling;
+    }
     // Exclude partial Today when completed previous days exist so morning sessions don't skew baseline.
     final completedPast = widget.report.dailyTotals
         .where((d) => d.dayOffset > 0 && d.totalMs > 0)

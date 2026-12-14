@@ -512,8 +512,9 @@ object ScreenTimeHelper {
         fun isTrackableApp(pkg: String?): Boolean =
             isTrackableAppInternal(pm, homePackages, trackableCache, pkg)
 
-        // Query persisted sessions & unlocks in one DB round-trip covering both selected day & weekly window.
-        val queryWindowStart = minOf(dayStarts[0], selectedStart)
+        // Query persisted sessions & unlocks in one DB round-trip covering selected week + rolling 7-day baseline.
+        val rollingBaselineStart = addCalendarDays(todayStart, -7)
+        val queryWindowStart = minOf(dayStarts[0], rollingBaselineStart, selectedStart)
         val queryWindowEnd = minOf(now, maxOf(dayEnds[6], selectedEnd))
         val allSessionsInWindow = dbHelper.queryScreenSessions(queryWindowStart, queryWindowEnd)
         val allUnlocksInWindow = dbHelper.queryScreenUnlocks(queryWindowStart, queryWindowEnd)
@@ -698,6 +699,41 @@ object ScreenTimeHelper {
             }
         }
 
+        // Compute accurate 7-day rolling baseline across the 7 completed days before todayStart
+        // when viewing the current week (so Sunday/Monday aren't skewed), or active days of a past week.
+        val isCurrentWeek = todayStart in dayStarts[0]..dayStarts[6]
+        val rollingSevenDayAvgMs: Long = if (isCurrentWeek) {
+            val prevDayIntervals = Array(7) { ArrayList<Pair<Long, Long>>() }
+            val prevDayStarts = LongArray(7) { i -> addCalendarDays(todayStart, -(7 - i)) }
+            val prevDayEnds = LongArray(7) { i -> addCalendarDays(prevDayStarts[i], 1) - 1L }
+            for (s in allSessionsInWindow) {
+                if (s.packageName == PACKAGE_LOCK_SCREEN || homePackages.contains(s.packageName)) continue
+                for (i in 0 until 7) {
+                    if (s.endAt <= prevDayStarts[i] || s.startAt >= prevDayEnds[i]) continue
+                    val cs = maxOf(s.startAt, prevDayStarts[i])
+                    val ce = minOf(s.endAt, prevDayEnds[i])
+                    if (ce - cs >= 1000L) prevDayIntervals[i].add(cs to ce)
+                }
+            }
+            val prevActiveTotals = (0 until 7)
+                .map { i -> sumMergedIntervals(mergeTimeIntervals(prevDayIntervals[i])) }
+                .filter { it > 0L }
+            if (prevActiveTotals.isNotEmpty()) {
+                prevActiveTotals.sum() / prevActiveTotals.size
+            } else {
+                selectedTotalMs
+            }
+        } else {
+            val weekActiveTotals = (0 until 7)
+                .filter { i -> dayStarts[i] < todayStart && dailyTotalMs[i] > 0L }
+                .map { i -> dailyTotalMs[i] }
+            if (weekActiveTotals.isNotEmpty()) {
+                weekActiveTotals.sum() / weekActiveTotals.size
+            } else {
+                selectedTotalMs
+            }
+        }
+
         val dayFmt = SimpleDateFormat("EEE", Locale.getDefault())
         val dailyList = ArrayList<Map<String, Any?>>(7)
         for (idx in 0 until 7) {
@@ -783,6 +819,7 @@ object ScreenTimeHelper {
             "launchCount" to totalLaunches,
             "notificationCount" to notifCount,
             "dailyGoalMinutes" to dailyGoalMinutes,
+            "rollingSevenDayAvgMs" to rollingSevenDayAvgMs,
             "longestSessionMs" to longestSessionMs,
             "longestSessionPackage" to longestSessionPkg,
             "longestSessionAppName" to (longestSessionPkg?.let { resolveAppName(pm, it) }),

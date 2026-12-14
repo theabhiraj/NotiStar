@@ -404,7 +404,7 @@ object NotistarPrefs {
 
     fun getEffectiveIgnoredPackagesForFeed(context: Context): Set<String> {
         val ignored = getIgnoredPackages(context)
-        if (getSystemUiMode(context) != "mute") return ignored
+        if (getSystemUiMode(context) == "on") return ignored
         return ignored + SYSTEM_UI_PACKAGES
     }
 
