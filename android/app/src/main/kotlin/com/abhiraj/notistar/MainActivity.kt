@@ -27,22 +27,34 @@ import io.flutter.plugin.common.MethodChannel
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.text.SimpleDateFormat
+import java.util.Collections
 import java.util.Date
 import java.util.Locale
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 
 class MainActivity : FlutterActivity() {
 
     private val ioExecutor = Executors.newCachedThreadPool()
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val iconCache = ConcurrentHashMap<String, ByteArray>()
+    private val iconCache: MutableMap<String, ByteArray> = Collections.synchronizedMap(
+        object : LinkedHashMap<String, ByteArray>(256, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ByteArray>?): Boolean =
+                size > 250
+        }
+    )
 
+    @Volatile
     private var pendingExportResult: MethodChannel.Result? = null
+    @Volatile
     private var pendingExportFile: File? = null
+    @Volatile
     private var pendingImportResult: MethodChannel.Result? = null
+    @Volatile
     private var pendingSaveImageResult: MethodChannel.Result? = null
+    @Volatile
     private var pendingSaveImagePath: String? = null
+    @Volatile
+    private var exportCountCache: Int = 0
     @Volatile
     private var lastPermissionSnapshot: String? = null
 
@@ -185,6 +197,19 @@ class MainActivity : FlutterActivity() {
 
     override fun onDestroy() {
         mainHandler.removeCallbacksAndMessages(null)
+        pendingExportResult?.let { res ->
+            pendingExportResult = null
+            runCatching { res.error("ACTIVITY_DESTROYED", "Activity closed", null) }
+        }
+        pendingImportResult?.let { res ->
+            pendingImportResult = null
+            runCatching { res.error("ACTIVITY_DESTROYED", "Activity closed", null) }
+        }
+        pendingSaveImageResult?.let { res ->
+            pendingSaveImageResult = null
+            pendingSaveImagePath = null
+            runCatching { res.error("ACTIVITY_DESTROYED", "Activity closed", null) }
+        }
         ioExecutor.shutdownNow()
         super.onDestroy()
     }
@@ -300,7 +325,7 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private var exportCountCache: Int = 0
+    // Backing state kept cleanly at class top with @Volatile for cross-thread safety.
 
     private fun handleMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
@@ -752,6 +777,7 @@ class MainActivity : FlutterActivity() {
                 } else {
                     NotistarPrefs.setAppScreenGoalMinutes(this, pkg, goalMinutes)
                 }
+                NotistarAppBlockerService.triggerImmediateCheck()
                 result.success(true)
             }
             "setStrictLimitMode" -> {
@@ -865,13 +891,16 @@ class MainActivity : FlutterActivity() {
     private fun loadAppIconBytes(pkg: String): ByteArray? {
         return try {
             val drawable = packageManager.getApplicationIcon(pkg)
-            val bitmap = drawableToScaledBitmap(drawable, 96)
+            val (bitmap, shouldRecycle) = drawableToScaledBitmap(drawable, 96)
             val stream = ByteArrayOutputStream()
-            bitmap.compress(Bitmap.CompressFormat.PNG, 90, stream)
-            val bytes = stream.toByteArray()
-            if (iconCache.size > 200) {
-                iconCache.clear()
+            try {
+                bitmap.compress(Bitmap.CompressFormat.PNG, 90, stream)
+            } finally {
+                if (shouldRecycle && !bitmap.isRecycled) {
+                    bitmap.recycle()
+                }
             }
+            val bytes = stream.toByteArray()
             iconCache[pkg] = bytes
             bytes
         } catch (_: Exception) {
@@ -879,24 +908,33 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun drawableToScaledBitmap(drawable: Drawable, maxSize: Int): Bitmap {
+    private fun drawableToScaledBitmap(drawable: Drawable, maxSize: Int): Pair<Bitmap, Boolean> {
         if (drawable is BitmapDrawable) {
             val src = drawable.bitmap
             if (src != null && !src.isRecycled && src.width > 0 && src.height > 0) {
-                return if (src.width > maxSize || src.height > maxSize) {
-                    Bitmap.createScaledBitmap(src, maxSize, maxSize, true)
-                } else {
-                    src
+                if (src.width > maxSize || src.height > maxSize) {
+                    val ratio = minOf(maxSize.toFloat() / src.width, maxSize.toFloat() / src.height)
+                    val targetW = (src.width * ratio).toInt().coerceAtLeast(1)
+                    val targetH = (src.height * ratio).toInt().coerceAtLeast(1)
+                    return Bitmap.createScaledBitmap(src, targetW, targetH, true) to true
                 }
+                return src to false
             }
         }
-        val width = drawable.intrinsicWidth.takeIf { it > 0 }?.coerceAtMost(maxSize) ?: maxSize
-        val height = drawable.intrinsicHeight.takeIf { it > 0 }?.coerceAtMost(maxSize) ?: maxSize
+        val rawW = drawable.intrinsicWidth.takeIf { it > 0 } ?: maxSize
+        val rawH = drawable.intrinsicHeight.takeIf { it > 0 } ?: maxSize
+        val ratio = if (rawW > maxSize || rawH > maxSize) {
+            minOf(maxSize.toFloat() / rawW, maxSize.toFloat() / rawH)
+        } else {
+            1f
+        }
+        val width = (rawW * ratio).toInt().coerceAtLeast(1)
+        val height = (rawH * ratio).toInt().coerceAtLeast(1)
         val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
         drawable.setBounds(0, 0, canvas.width, canvas.height)
         drawable.draw(canvas)
-        return bitmap
+        return bitmap to true
     }
 
     private fun startActivitySafely(intent: Intent): Boolean {

@@ -373,12 +373,12 @@ object NotistarPrefs {
         SYSTEM_UI_PACKAGES.contains(packageName)
 
     fun getSystemUiMode(context: Context): String {
-        val raw = prefs(context).getString(KEY_SYSTEM_UI_MODE, "off")
-        return if (raw != null && VALID_SYSTEM_UI_MODES.contains(raw)) raw else "off"
+        val raw = prefs(context).getString(KEY_SYSTEM_UI_MODE, "on")
+        return if (raw != null && VALID_SYSTEM_UI_MODES.contains(raw)) raw else "on"
     }
 
     fun setSystemUiMode(context: Context, mode: String) {
-        val normalized = if (VALID_SYSTEM_UI_MODES.contains(mode)) mode else "off"
+        val normalized = if (VALID_SYSTEM_UI_MODES.contains(mode)) mode else "on"
         val ignored = getIgnoredPackages(context).toMutableSet()
         val blocked = getBlockedCapturePackages(context).toMutableSet()
         when (normalized) {

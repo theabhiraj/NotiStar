@@ -4162,7 +4162,7 @@ void main() {
   });
 
   testWidgets(
-      'System UI notifications default to Off and toggle between Off, On, and Mute cleanly',
+      'System UI notifications default to On and toggle between Off, On, and Mute cleanly',
       (WidgetTester tester) async {
     final now = DateTime.now().millisecondsSinceEpoch;
     final api = FakeNotistarApi(
@@ -4191,17 +4191,32 @@ void main() {
           isGroupSummary: false,
           isStarred: false,
         ),
+        NotificationRecord(
+          id: 402,
+          notificationKey: '0|android|2|null|0',
+          packageName: 'android',
+          appName: 'Android System',
+          title: 'USB debugging connected',
+          text: 'Tap to disable',
+          postedAt: now - 2000,
+          capturedAt: now - 2000,
+          isOngoing: true,
+          isGroupSummary: false,
+          isStarred: false,
+        ),
       ],
     );
     addTearDown(api.dispose);
 
-    expect(api.settings.systemUiMode, 'off');
+    expect(api.settings.systemUiMode, 'on');
 
     await tester.pumpWidget(NotistarApp(api: api));
     await tester.pumpAndSettle();
 
-    // Off hides even pre-existing System UI notifications on Feed
-    expect(find.text('Charging slowly'), findsNothing);
+    // On (default) shows existing System UI and Android System notifications on Feed
+    expect(find.text('Charging slowly'), findsOneWidget);
+    expect(find.text('USB debugging connected'), findsOneWidget);
+    expect(find.text('Apps (2)'), findsOneWidget);
 
     await tester.tap(find.byTooltip('Settings'));
     await tester.pumpAndSettle();
@@ -4214,18 +4229,23 @@ void main() {
     await tester.ensureVisible(find.text('Mute'));
     await tester.pumpAndSettle();
 
-    expect(find.text('Not captured or saved'), findsOneWidget);
-
-    // Choose On (Show in Feed)
-    await tester.tap(find.text('On'));
-    await tester.pumpAndSettle();
-    expect(api.settings.systemUiMode, 'on');
     expect(find.text('Captured and shown in Feed'), findsOneWidget);
 
-    // Verify back on Feed reveals System UI card when On
+    // Choose Off (Hides existing from Feed & stops capturing new alerts)
+    await tester.tap(find.text('Off'));
+    await tester.pumpAndSettle();
+    expect(api.settings.systemUiMode, 'off');
+    expect(
+      find.text('Hidden from Feed; new alerts not captured'),
+      findsOneWidget,
+    );
+
+    // Verify back on Feed hides existing System UI & Android System cards when Off
     await tester.pageBack();
     await tester.pumpAndSettle();
-    expect(find.text('Charging slowly'), findsOneWidget);
+    expect(find.text('Charging slowly'), findsNothing);
+    expect(find.text('USB debugging connected'), findsNothing);
+    expect(find.text('Apps (0)'), findsOneWidget);
 
     await tester.tap(find.byTooltip('Settings'));
     await tester.pumpAndSettle();
@@ -4434,5 +4454,53 @@ void main() {
     expect(find.text('System UI'), findsOneWidget);
     expect(find.text('0 hidden notifications'), findsOneWidget);
     expect(find.text('com.android.systemui'), findsNothing);
+  });
+
+  testWidgets(
+      'Transport media notifications render in Feed and are excluded from Calls filter',
+      (WidgetTester tester) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final mediaRecord = NotificationRecord(
+      id: 501,
+      notificationKey: '0|com.android.chrome|101|null|1000',
+      packageName: 'com.android.chrome',
+      appName: 'Chrome',
+      title: 'Video Call Prank - YouTube',
+      text: 'YouTube',
+      category: 'transport',
+      postedAt: now - 1000,
+      capturedAt: now - 1000,
+      isOngoing: true,
+      isGroupSummary: false,
+      isStarred: false,
+    );
+    expect(mediaRecord.isCall, isFalse);
+
+    final api = FakeNotistarApi(
+      status: const ServiceStatus(
+        notificationAccessGranted: true,
+        listenerConnected: true,
+        batteryOptimizationIgnored: true,
+        keepAliveRunning: true,
+        postNotificationsGranted: true,
+        callLogGranted: true,
+        androidSdkInt: 36,
+        manufacturer: 'Google',
+        model: 'Pixel',
+      ),
+      initialRecords: [mediaRecord],
+    );
+    addTearDown(api.dispose);
+
+    await tester.pumpWidget(NotistarApp(api: api));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Video Call Prank - YouTube'), findsOneWidget);
+    expect(find.text('Ongoing'), findsOneWidget);
+
+    await tester.tap(find.text('Calls'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Video Call Prank - YouTube'), findsNothing);
   });
 }

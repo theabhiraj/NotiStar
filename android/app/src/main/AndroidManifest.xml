@@ -29,6 +29,7 @@
     <application
         android:label="NotiStar"
         android:name="${applicationName}"
+        android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round">
         <activity
@@ -79,8 +80,8 @@
             android:name=".AppLimitBlockedActivity"
             android:exported="false"
             android:excludeFromRecents="true"
-            android:launchMode="singleTop"
-            android:noHistory="true"
+            android:launchMode="singleTask"
+            android:taskAffinity="com.abhiraj.notistar.applock"
             android:theme="@style/NormalTheme" />
 
         <!-- Persistent foreground service (like companion watch apps) to resist OEM background killers -->

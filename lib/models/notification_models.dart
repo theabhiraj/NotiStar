@@ -78,7 +78,7 @@ class NotificationRecord {
         pkg.contains('.phone')) {
       return true;
     }
-    if (category == 'msg') return false;
+    if (category == 'msg' || category == 'transport') return false;
     final combined = '${title ?? ''} ${text ?? ''}'.toLowerCase();
     return combined.contains('missed call') ||
         combined.contains('missed voice call') ||
@@ -382,7 +382,7 @@ class CaptureSettings {
     this.defaultFeedFilter = 'all',
     this.showNoOngoingFilter = false,
     this.showTags = true,
-    this.systemUiMode = 'off',
+    this.systemUiMode = 'on',
     this.themeMode = 'system',
   });
 
@@ -406,7 +406,7 @@ class CaptureSettings {
     defaultFeedFilter: 'all',
     showNoOngoingFilter: false,
     showTags: true,
-    systemUiMode: 'off',
+    systemUiMode: 'on',
     themeMode: 'system',
   );
 
@@ -417,7 +417,7 @@ class CaptureSettings {
       case 'mute':
         return value!;
       default:
-        return 'off';
+        return 'on';
     }
   }
 

@@ -27,6 +27,15 @@ class NotificationDatabaseHelper private constructor(context: Context) :
         setWriteAheadLoggingEnabled(true)
     }
 
+    override fun onConfigure(db: SQLiteDatabase) {
+        super.onConfigure(db)
+        db.enableWriteAheadLogging()
+        try {
+            db.rawQuery("PRAGMA busy_timeout = 3000", null).use { it.moveToFirst() }
+        } catch (_: Exception) {
+        }
+    }
+
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
             """
@@ -606,9 +615,12 @@ class NotificationDatabaseHelper private constructor(context: Context) :
                     val lastBigText = cursor.getStringOrNull(6)
                     val lastImagePath = cursor.getStringOrNull(7)
                     val lastActionUri = cursor.getStringOrNull(8)
-                    val withinWindow = isInitialSync || postedAt <= lastPostedAt + 1000L
                     val samePayload = lastTitle == title && lastText == text && lastBigText == bigText
-                    if (removedAtNull && withinWindow && (lastHash == contentHash || samePayload)) {
+                    val isSameActiveMediaPlayback =
+                        removedAtNull && category == "transport" && lastTitle == title && lastText == text
+                    val withinWindow =
+                        isInitialSync || isSameActiveMediaPlayback || postedAt <= lastPostedAt + 1000L
+                    if (removedAtNull && withinWindow && (lastHash == contentHash || samePayload || isSameActiveMediaPlayback)) {
                         val patch = ContentValues()
                         if (lastImagePath.isNullOrBlank() && imagePathProvider != null) {
                             val newImagePath = imagePathProvider.invoke()?.takeIf { it.isNotBlank() }
@@ -2505,6 +2517,7 @@ class NotificationDatabaseHelper private constructor(context: Context) :
     fun clearSavedImages(): Map<String, Any> {
         val db = writableDatabase
         db.execSQL("UPDATE $TABLE_NOTIFICATIONS SET $COL_IMAGE_PATH = NULL WHERE $COL_IMAGE_PATH IS NOT NULL")
+        resetThreadSnapshotImageFlags(db, targetRowIds = null, targetKeys = null)
         val (freedBytes, removedFiles) = NotificationImageHelper.clearAllImages(appContext)
         return mapOf(
             "freedBytes" to freedBytes,
@@ -2550,6 +2563,7 @@ class NotificationDatabaseHelper private constructor(context: Context) :
         if (cleanIds.isEmpty()) return 0
         val db = writableDatabase
         val paths = ArrayList<String>()
+        val affectedKeys = LinkedHashSet<String>()
         var updated = 0
         val batchSize = 400
         db.beginTransaction()
@@ -2561,23 +2575,76 @@ class NotificationDatabaseHelper private constructor(context: Context) :
                 val placeholders = slice.joinToString(",") { "?" }
                 val args = slice.map { it.toString() }.toTypedArray()
                 db.rawQuery(
-                    "SELECT $COL_IMAGE_PATH FROM $TABLE_NOTIFICATIONS WHERE $COL_ID IN ($placeholders) AND $COL_IMAGE_PATH IS NOT NULL",
+                    "SELECT $COL_IMAGE_PATH, $COL_NOTIFICATION_KEY FROM $TABLE_NOTIFICATIONS WHERE $COL_ID IN ($placeholders) AND $COL_IMAGE_PATH IS NOT NULL",
                     args
                 ).use { cursor ->
                     while (cursor.moveToNext()) {
                         cursor.getStringOrNull(0)?.takeIf { it.isNotBlank() }?.let { paths.add(it) }
+                        cursor.getStringOrNull(1)?.takeIf { it.isNotBlank() }?.let { affectedKeys.add(it) }
                     }
                 }
                 val values = ContentValues().apply { putNull(COL_IMAGE_PATH) }
                 updated += db.update(TABLE_NOTIFICATIONS, values, "$COL_ID IN ($placeholders)", args)
                 i = end
             }
+            resetThreadSnapshotImageFlags(
+                db = db,
+                targetRowIds = cleanIds.toHashSet(),
+                targetKeys = affectedKeys,
+            )
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
         }
         deleteUnusedImageFiles(db, paths)
         return updated
+    }
+
+    private fun resetThreadSnapshotImageFlags(
+        db: SQLiteDatabase,
+        targetRowIds: Set<Long>?,
+        targetKeys: Set<String>?,
+    ) {
+        if (targetKeys != null && targetKeys.isEmpty()) return
+        val keys = targetKeys?.toList() ?: run {
+            val all = ArrayList<String>()
+            db.rawQuery("SELECT $COL_NOTIFICATION_KEY FROM $TABLE_THREAD_SNAPSHOTS", null).use { cursor ->
+                while (cursor.moveToNext()) {
+                    cursor.getStringOrNull(0)?.takeIf { it.isNotBlank() }?.let { all.add(it) }
+                }
+            }
+            all
+        }
+        val nowMs = System.currentTimeMillis()
+        for (key in keys) {
+            val entries = loadThreadSnapshot(db, key)
+            if (entries.isEmpty()) continue
+            var changed = false
+            val arr = JSONArray()
+            for (e in entries) {
+                val shouldClear = e.hasImg && (targetRowIds == null || targetRowIds.contains(e.rowId))
+                if (shouldClear) changed = true
+                arr.put(
+                    JSONObject().apply {
+                        put("sig", e.sig)
+                        put("txt", e.txt)
+                        put("fmt", e.fmt)
+                        put("ts", e.ts)
+                        put("rowId", e.rowId)
+                        put("hasImg", if (shouldClear) false else e.hasImg)
+                        put("placeholder", e.placeholder)
+                    }
+                )
+            }
+            if (changed) {
+                val cv = ContentValues().apply {
+                    put(COL_NOTIFICATION_KEY, key)
+                    put(COL_SNAPSHOT_JSON, arr.toString())
+                    put(COL_UPDATED_AT, nowMs)
+                }
+                db.insertWithOnConflict(TABLE_THREAD_SNAPSHOTS, null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            }
+        }
     }
 
     private fun compactDatabase(db: SQLiteDatabase) {

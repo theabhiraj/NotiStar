@@ -20,14 +20,65 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 
 class AppLimitBlockedActivity : Activity() {
 
     private var blockedPackage: String = ""
+    private var backCallback: OnBackInvokedCallback? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        renderFromIntent(intent)
+        registerPredictiveBackHandler()
+    }
 
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        if (intent != null) {
+            setIntent(intent)
+            renderFromIntent(intent)
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        isCurrentlyVisible = true
+        activeBlockedPackage = blockedPackage
+    }
+
+    override fun onPause() {
+        super.onPause()
+        isCurrentlyVisible = false
+    }
+
+    override fun onDestroy() {
+        isCurrentlyVisible = false
+        if (activeBlockedPackage == blockedPackage) {
+            activeBlockedPackage = null
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            backCallback?.let { cb ->
+                runCatching { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(cb) }
+            }
+            backCallback = null
+        }
+        super.onDestroy()
+    }
+
+    private fun registerPredictiveBackHandler() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && backCallback == null) {
+            val cb = OnBackInvokedCallback { goHome() }
+            backCallback = cb
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                cb
+            )
+        }
+    }
+
+    private fun renderFromIntent(targetIntent: Intent) {
         val isDark = resolveIsDarkTheme()
         applySystemBars(isDark)
 
@@ -47,9 +98,10 @@ class AppLimitBlockedActivity : Activity() {
             intArrayOf(Color.parseColor("#3646D8"), Color.parseColor("#4F5FF0"))
         }
 
-        blockedPackage = intent.getStringExtra(NotistarAppBlockerService.EXTRA_BLOCKED_PACKAGE) ?: ""
-        val usedMs = intent.getLongExtra(NotistarAppBlockerService.EXTRA_USED_MS, 0L)
-        val limitMinutes = intent.getIntExtra(NotistarAppBlockerService.EXTRA_LIMIT_MINUTES, 0)
+        blockedPackage = targetIntent.getStringExtra(NotistarAppBlockerService.EXTRA_BLOCKED_PACKAGE) ?: ""
+        activeBlockedPackage = blockedPackage
+        val usedMs = targetIntent.getLongExtra(NotistarAppBlockerService.EXTRA_USED_MS, 0L)
+        val limitMinutes = targetIntent.getIntExtra(NotistarAppBlockerService.EXTRA_LIMIT_MINUTES, 0)
         val strictMode = if (blockedPackage.isNotEmpty()) {
             NotistarPrefs.isStrictLimitModeForPackage(this, blockedPackage)
         } else {
@@ -236,7 +288,7 @@ class AppLimitBlockedActivity : Activity() {
                         blockedPackage,
                         System.currentTimeMillis() + 5L * 60_000L
                     )
-                    finish()
+                    finishAndRemoveTask()
                 }
             }
             val lp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(46)).apply {
@@ -319,10 +371,18 @@ class AppLimitBlockedActivity : Activity() {
     private fun goHome() {
         val homeIntent = Intent(Intent.ACTION_MAIN).apply {
             addCategory(Intent.CATEGORY_HOME)
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
         }
         startActivity(homeIntent)
-        finish()
+        finishAndRemoveTask()
+    }
+
+    companion object {
+        @Volatile
+        var isCurrentlyVisible: Boolean = false
+
+        @Volatile
+        var activeBlockedPackage: String? = null
     }
 
     private fun dp(value: Int): Int =

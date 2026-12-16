@@ -1031,7 +1031,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           'on' => 'Captured and shown in Feed',
                           'mute' =>
                             'Hidden from Feed, viewable in Muted apps',
-                          _ => 'Not captured or saved',
+                          _ => 'Hidden from Feed; new alerts not captured',
                         },
                         style: TextStyle(
                           fontSize: 12.5,
@@ -1390,16 +1390,21 @@ class _MutedAppNotificationsSheetState
 
   Future<void> _load() async {
     setState(() => _loading = true);
-    final items = await widget.api.getNotifications(
-      limit: 300,
-      packageName: widget.packageName,
-      includeMuted: true,
-    );
-    if (!mounted) return;
-    setState(() {
-      _items = items;
-      _loading = false;
-    });
+    try {
+      final items = await widget.api.getNotifications(
+        limit: 300,
+        packageName: widget.packageName,
+        includeMuted: true,
+      );
+      if (!mounted) return;
+      setState(() {
+        _items = items;
+        _loading = false;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _loading = false);
+    }
   }
 
   List<NotificationRecord> get _filtered {

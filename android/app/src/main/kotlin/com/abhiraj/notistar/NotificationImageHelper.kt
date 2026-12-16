@@ -46,6 +46,8 @@ object NotificationImageHelper {
         extras: Bundle,
         title: String?,
         text: String?,
+        isMediaPlayback: Boolean = false,
+        mediaArtBitmap: Bitmap? = null,
     ): ExtractedMedia? {
         val hasMessagingStyle = hasMessagingStyleExtras(extras)
         val allowFallback = !hasMessagingStyle || isMediaOrStickerText("${title.orEmpty()} ${text.orEmpty()}")
@@ -66,6 +68,8 @@ object NotificationImageHelper {
             allowMessagingFallback = allowFallback,
             hasMessagingStyle = hasMessagingStyle,
             avatarHashes = avatarHashes,
+            isMediaPlayback = isMediaPlayback,
+            mediaArtBitmap = mediaArtBitmap,
         )
     }
 
@@ -81,6 +85,8 @@ object NotificationImageHelper {
         allowMessagingFallback: Boolean,
         hasMessagingStyle: Boolean,
         avatarHashes: Set<String> = emptySet(),
+        isMediaPlayback: Boolean = false,
+        mediaArtBitmap: Bitmap? = null,
     ): ExtractedMedia? {
         // 1. Explicit per-message Media URI (auto-downloaded WhatsApp/Telegram photos & WebP stickers)
         if (messageUri != null) {
@@ -107,6 +113,10 @@ object NotificationImageHelper {
         val bigPicture = getParcelableCompat(extras, Notification.EXTRA_PICTURE, Bitmap::class.java)
         if (bigPicture != null && !bigPicture.isRecycled) {
             encodeBitmap(bigPicture)?.let { return it }
+        }
+
+        if (isMediaPlayback && mediaArtBitmap != null && !mediaArtBitmap.isRecycled) {
+            encodeBitmap(mediaArtBitmap)?.let { return it }
         }
 
         // 3. Single non-MessagingStyle or standalone MessagingStyle URI fallback
@@ -153,6 +163,7 @@ object NotificationImageHelper {
             combined.contains("shared a photo")
 
         val allowLargeIcon = pkg == "com.google.android.apps.photos" ||
+            isMediaPlayback ||
             (!hasMessagingStyle && isGeneralMediaHint) ||
             (hasMessagingStyle && (isRichSocialMediaText || messageUri != null))
 

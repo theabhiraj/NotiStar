@@ -391,10 +391,38 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           _searchController.clear();
           _appsSearchController.clear();
           _appsSearchQuery = '';
-        } else if (!settings.showNoOngoingFilter &&
-            _filters.filterMode == 'no_ongoing') {
-          _filters = _filters.copyWith(filterMode: 'all');
+        } else {
+          final cleanedPackages = _filters.selectedPackages
+              .where(
+                (pkg) =>
+                    !settings.ignoredPackages.contains(pkg) &&
+                    !(settings.systemUiMode != 'on' &&
+                        (pkg == 'com.android.systemui' || pkg == 'android')),
+              )
+              .toSet();
+          final nextMode = (!settings.showNoOngoingFilter &&
+                  _filters.filterMode == 'no_ongoing')
+              ? 'all'
+              : _filters.filterMode;
+          if (cleanedPackages.length != _filters.selectedPackages.length ||
+              nextMode != _filters.filterMode) {
+            _filters = _filters.copyWith(
+              filterMode: nextMode,
+              selectedPackages: cleanedPackages,
+            );
+          }
         }
+        _notifications =
+            _notifications.where((n) => !_isHiddenRecord(n)).toList();
+        _appSummaries = _appSummaries
+            .where(
+              (a) =>
+                  !settings.ignoredPackages.contains(a.packageName) &&
+                  !(settings.systemUiMode != 'on' &&
+                      (a.packageName == 'com.android.systemui' ||
+                          a.packageName == 'android')),
+            )
+            .toList();
         if (!status.notificationAccessGranted) {
           _holdingOnboardingScreen = true;
         }
@@ -585,19 +613,23 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   Future<void> _toggleStar(NotificationRecord record) async {
     final next = !record.isStarred;
-    final ok = await widget.api.setStarred(record.id, next);
-    if (!ok || !mounted) return;
-    setState(() {
-      if (_filters.starredOnly && !next) {
-        _notifications.removeWhere((n) => n.id == record.id);
-        if (_matchingCount > 0) _matchingCount -= 1;
-      } else {
-        _notifications = _notifications
-            .map((n) => n.id == record.id ? n.copyWith(isStarred: next) : n)
-            .toList();
-      }
-    });
-    await _refreshStats();
+    try {
+      final ok = await widget.api.setStarred(record.id, next);
+      if (!ok || !mounted) return;
+      setState(() {
+        if (_filters.starredOnly && !next) {
+          _notifications.removeWhere((n) => n.id == record.id);
+          if (_matchingCount > 0) _matchingCount -= 1;
+        } else {
+          _notifications = _notifications
+              .map((n) => n.id == record.id ? n.copyWith(isStarred: next) : n)
+              .toList();
+        }
+      });
+      await _refreshStats();
+    } catch (_) {
+      // Keep UI responsive if platform call fails transiently.
+    }
   }
 
   void _toggleStarredFilter() {
@@ -629,8 +661,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _refreshStats() async {
-    final stats = await widget.api.getStats();
-    if (mounted) setState(() => _stats = stats);
+    try {
+      final stats = await widget.api.getStats();
+      if (mounted) setState(() => _stats = stats);
+    } catch (_) {
+      // Ignore transient bridge errors during background refresh.
+    }
   }
 
   Future<void> _confirmTogglePackageIgnored(
@@ -665,30 +701,38 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   Future<void> _togglePackageIgnored(String packageName, String appName) async {
     final currentlyIgnored = _settings.ignoredPackages.contains(packageName);
-    final updated = await widget.api.updateSettings(
-      togglePackageName: packageName,
-      toggleIgnored: !currentlyIgnored,
-    );
-    if (!mounted) return;
-    setState(() {
-      _settings = updated;
-      if (!currentlyIgnored && _filters.selectedPackages.contains(packageName)) {
-        final next = Set<String>.from(_filters.selectedPackages)
-          ..remove(packageName);
-        _filters = _filters.copyWith(selectedPackages: next);
-      }
-    });
-    await _refreshAll();
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          currentlyIgnored
-              ? 'Unmuted $appName — visible in Feed again'
-              : 'Muted $appName — still saved under Settings > Muted apps',
+    try {
+      final updated = await widget.api.updateSettings(
+        togglePackageName: packageName,
+        toggleIgnored: !currentlyIgnored,
+      );
+      if (!mounted) return;
+      setState(() {
+        _settings = updated;
+        if (!currentlyIgnored &&
+            _filters.selectedPackages.contains(packageName)) {
+          final next = Set<String>.from(_filters.selectedPackages)
+            ..remove(packageName);
+          _filters = _filters.copyWith(selectedPackages: next);
+        }
+      });
+      await _refreshAll();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            currentlyIgnored
+                ? 'Unmuted $appName — visible in Feed again'
+                : 'Muted $appName — still saved under Settings > Muted apps',
+          ),
         ),
-      ),
-    );
+      );
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not update mute setting for $appName')),
+      );
+    }
   }
 
   void _openPersonCallHistory(NotificationRecord record) {
@@ -1620,11 +1664,13 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     List<String> highlightTerms,
   ) {
     final ns = context.nsColors;
+    final visibleNotifications =
+        _notifications.where((n) => !_isHiddenRecord(n)).toList();
     return RefreshIndicator(
       onRefresh: () => _refreshAll(silent: true),
       child: _loadingFeed
           ? const Center(child: CircularProgressIndicator())
-          : _notifications.isEmpty
+          : visibleNotifications.isEmpty
               ? ListView(
                   padding: const EdgeInsets.only(bottom: 96),
                   children: [
@@ -1684,26 +1730,26 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                   key: const PageStorageKey<String>('feed_list'),
                   controller: _feedScrollController,
                   padding: const EdgeInsets.only(bottom: 96),
-                  itemCount: _notifications.length + (_loadingMore ? 1 : 0),
+                  itemCount: visibleNotifications.length + (_loadingMore ? 1 : 0),
                   itemBuilder: (context, index) {
-                    if (index >= _notifications.length) {
+                    if (index >= visibleNotifications.length) {
                       return const Padding(
                         padding: EdgeInsets.all(16),
                         child: Center(child: CircularProgressIndicator()),
                       );
                     }
-                    final record = _notifications[index];
+                    final record = visibleNotifications[index];
                     final showHeader = index == 0 ||
                         !isSameCalendarDay(
-                          _notifications[index - 1].capturedAt,
+                          visibleNotifications[index - 1].capturedAt,
                           record.capturedAt,
                         );
                     var dayCount = 0;
                     if (showHeader) {
-                      for (var i = index; i < _notifications.length; i++) {
+                      for (var i = index; i < visibleNotifications.length; i++) {
                         if (!isSameCalendarDay(
                           record.capturedAt,
-                          _notifications[i].capturedAt,
+                          visibleNotifications[i].capturedAt,
                         )) {
                           break;
                         }

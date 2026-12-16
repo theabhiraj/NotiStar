@@ -7,6 +7,10 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.database.ContentObserver
+import android.graphics.Bitmap
+import android.media.MediaMetadata
+import android.media.session.MediaController
+import android.media.session.MediaSession
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -185,6 +189,16 @@ class NotistarListenerService : NotificationListenerService() {
         val summaryText = extras.getCharSequence(Notification.EXTRA_SUMMARY_TEXT)?.toString()?.trim()?.takeIf { it.isNotEmpty() }
         val conversationTitle = extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE)?.toString()?.trim()?.takeIf { it.isNotEmpty() }
         val isGroupConversation = extras.getBoolean(Notification.EXTRA_IS_GROUP_CONVERSATION, false)
+        val template = extras.getString("android.template").orEmpty()
+        val hasMediaSession = extras.containsKey(Notification.EXTRA_MEDIA_SESSION)
+        val isMediaPlayback = notification.category == Notification.CATEGORY_TRANSPORT ||
+            hasMediaSession ||
+            template.contains("MediaStyle", ignoreCase = true)
+        val mediaSessionInfo = if (isMediaPlayback) {
+            extractMediaSessionInfo(ctx, extras)
+        } else {
+            null
+        }
         val messagingEntries = extractMessagingEntries(
             extras = extras,
             rawTitle = rawTitle,
@@ -192,27 +206,40 @@ class NotistarListenerService : NotificationListenerService() {
             isGroupConversation = isGroupConversation,
         )
         val hasMessagingStyle = messagingEntries.isNotEmpty() ||
-            extras.getString("android.template").orEmpty().contains("MessagingStyle", ignoreCase = true)
+            template.contains("MessagingStyle", ignoreCase = true)
         val bigText = if (messagingEntries.isNotEmpty()) {
             messagingEntries.joinToString("\n") { it.formattedBody }
         } else {
             extractExpandedText(extras)
         }
-        val title = normalizeTitle(
+        val normalizedBaseTitle = normalizeTitle(
             rawTitle = rawTitle,
             appNameHint = pkg,
             conversationTitle = conversationTitle,
             isGroupConversation = isGroupConversation,
             messagingEntries = messagingEntries,
         )
+        val title = if (isMediaPlayback &&
+            (normalizedBaseTitle.isNullOrBlank() ||
+                normalizedBaseTitle.equals(resolveAppName(pkg), ignoreCase = true)) &&
+            !mediaSessionInfo?.title.isNullOrBlank()
+        ) {
+            mediaSessionInfo.title
+        } else {
+            normalizedBaseTitle
+        }
 
         val category = notification.category
         val showChronometer = extras.getBoolean(Notification.EXTRA_SHOW_CHRONOMETER, false)
         val isCallLike = isCallLikeNotification(pkg, notification, extras, title, rawText, bigText, showChronometer, hasMessagingStyle)
-        val effectiveCategory = if (isCallLike) Notification.CATEGORY_CALL else category
+        val effectiveCategory = when {
+            isCallLike -> Notification.CATEGORY_CALL
+            isMediaPlayback -> Notification.CATEGORY_TRANSPORT
+            else -> category
+        }
         val isCall = effectiveCategory == Notification.CATEGORY_CALL
 
-        if (isOngoing && !isCallLike) {
+        if (isOngoing && !isCallLike && !isMediaPlayback) {
             val maxProgress = extras.getInt(Notification.EXTRA_PROGRESS_MAX, 0)
             val progress = extras.getInt(Notification.EXTRA_PROGRESS, 0)
             val indeterminate = extras.getBoolean(Notification.EXTRA_PROGRESS_INDETERMINATE, false)
@@ -226,7 +253,11 @@ class NotistarListenerService : NotificationListenerService() {
             }
         }
 
-        val text = rawText ?: if (isCall) subText ?: "Call" else null
+        val text = rawText ?: when {
+            isCall -> subText ?: "Call"
+            isMediaPlayback -> firstNonBlank(mediaSessionInfo?.artist, subText)
+            else -> null
+        }
         val notificationKey = sbn.key
         val channelId = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) notification.channelId else null
         val rawPostedAt = sbn.postTime.takeIf { it > 0 } ?: System.currentTimeMillis()
@@ -400,7 +431,7 @@ class NotistarListenerService : NotificationListenerService() {
             return
         }
 
-        val extractedMedia = if (!isOngoing || isCallLike) {
+        val extractedMedia = if (!isOngoing || isCallLike || isMediaPlayback) {
             NotificationImageHelper.extractNotificationImage(
                 context = ctx,
                 sbn = sbn,
@@ -408,6 +439,8 @@ class NotistarListenerService : NotificationListenerService() {
                 extras = extras,
                 title = title,
                 text = text,
+                isMediaPlayback = isMediaPlayback,
+                mediaArtBitmap = mediaSessionInfo?.artBitmap,
             )
         } else {
             null
@@ -796,6 +829,46 @@ class NotistarListenerService : NotificationListenerService() {
         return false
     }
 
+    private data class MediaSessionInfo(
+        val title: String?,
+        val artist: String?,
+        val artBitmap: Bitmap?,
+    )
+
+    @Suppress("DEPRECATION")
+    private fun extractMediaSessionInfo(context: Context, extras: Bundle): MediaSessionInfo? {
+        return try {
+            val token: MediaSession.Token? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                extras.getParcelable(Notification.EXTRA_MEDIA_SESSION, MediaSession.Token::class.java)
+            } else {
+                extras.getParcelable(Notification.EXTRA_MEDIA_SESSION)
+            }
+            if (token == null) return null
+            val controller = MediaController(context, token)
+            val meta = controller.metadata ?: return null
+            val mediaTitle = firstNonBlank(
+                meta.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE),
+                meta.getString(MediaMetadata.METADATA_KEY_TITLE),
+            )
+            val mediaArtist = firstNonBlank(
+                meta.getString(MediaMetadata.METADATA_KEY_ARTIST),
+                meta.getString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE),
+                meta.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST),
+                meta.getString(MediaMetadata.METADATA_KEY_ALBUM),
+            )
+            val art = meta.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON)
+                ?: meta.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
+                ?: meta.getBitmap(MediaMetadata.METADATA_KEY_ART)
+            MediaSessionInfo(
+                title = mediaTitle,
+                artist = mediaArtist,
+                artBitmap = art?.takeIf { !it.isRecycled },
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private fun extractExpandedText(extras: Bundle): String? {
         val explicitBigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim()
         if (!explicitBigText.isNullOrEmpty()) {
@@ -905,8 +978,11 @@ class NotistarListenerService : NotificationListenerService() {
             return true
         }
         if (notification.category == Notification.CATEGORY_MESSAGE ||
+            notification.category == Notification.CATEGORY_TRANSPORT ||
             hasMessagingStyle ||
-            template.contains("MessagingStyle", ignoreCase = true)
+            template.contains("MessagingStyle", ignoreCase = true) ||
+            template.contains("MediaStyle", ignoreCase = true) ||
+            extras.containsKey(Notification.EXTRA_MEDIA_SESSION)
         ) {
             return false
         }

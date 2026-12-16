@@ -79,11 +79,17 @@ object ScreenTimeHelper {
         return sessions.sumOf { it.durationMs }
     }
 
-    fun getTodayUsageByPackageMap(context: Context): Map<String, Long> {
+    fun resolveHomeLauncherPackagesSet(context: Context): Set<String> =
+        resolveHomeLauncherPackages(context.packageManager)
+
+    fun getTodayUsageByPackageMap(
+        context: Context,
+        forceSync: Boolean = false,
+    ): Map<String, Long> {
         if (!isUsageAccessGranted(context)) return emptyMap()
         val now = System.currentTimeMillis()
-        if ((now - lastSyncAtMs) >= 2_500L) {
-            syncRecentUsageEventsToDb(context, now, force = false)
+        if (forceSync || (now - lastSyncAtMs) >= 2_500L) {
+            syncRecentUsageEventsToDb(context, now, force = forceSync)
         }
         val todayStart = normalizeDayStart(now)
         val sessions = NotificationDatabaseHelper.getInstance(context)
